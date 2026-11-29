@@ -660,7 +660,7 @@ class Bot:
         channel = html.escape(self.channel_url) if self.channel_url else ''
         return ('🤖 <b>机器人说明</b>\n\n'
                 f'<b>入群验证</b>\n1. 关注本群关联频道 {channel}\n'
-                '2. 在机器人私聊中打开验证页，完成 Cloudflare 人机验证。\n'
+                '2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n'
                 f'请在 {self.verification.limit_text()}内完成。超时后可重新申请入群。\n'
                 '管理员与群主直接放行。\n\n'
                 '<b>命令</b>\n'
