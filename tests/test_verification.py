@@ -67,7 +67,7 @@ class VerificationTests(unittest.TestCase):
         card = self.request()
         self.bot.ai.typesafe_key = 'test'
         with patch.object(self.bot.ai, 'profile_ad_score') as score:
-            self.assertIsNone(self.request(bio='https://t.me/sooo?start=a_8500934744'))
+            self.assertIsNone(self.request(bio='https://t.me/sooo?start=a_1234567890'))
         score.assert_not_called()
         self.complete(card)
         self.assertIn('declineChatJoinRequest', self.methods())
