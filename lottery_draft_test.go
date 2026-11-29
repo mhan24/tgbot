@@ -83,7 +83,7 @@ func TestLotteryDraftConfirmOnce(t *testing.T) {
 	if err := store.SaveDraft(d, preview); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ConfirmDraft(group, preview, now); err == nil {
+	if _, err := store.ConfirmDraft(group, preview, now, nil); err == nil {
 		t.Fatal("invalid preview should roll back")
 	}
 	valid := preview
@@ -91,12 +91,12 @@ func TestLotteryDraftConfirmOnce(t *testing.T) {
 	if err := store.SaveDraft(preview, valid); err != nil {
 		t.Fatal("draft could not be corrected after failure", err)
 	}
-	if _, err := store.ConfirmDraft(-100, valid, now); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.ConfirmDraft(-100, valid, now, nil); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("group draft published to wrong group", err)
 	}
 	wrong := valid
 	wrong.Prompt--
-	if _, err := store.ConfirmDraft(group, wrong, now); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.ConfirmDraft(group, wrong, now, nil); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("stale prompt published", err)
 	}
 	var workers sync.WaitGroup
@@ -104,7 +104,7 @@ func TestLotteryDraftConfirmOnce(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			_, err := store.ConfirmDraft(group, valid, now)
+			_, err := store.ConfirmDraft(group, valid, now, nil)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				t.Error(err)
 			}
@@ -176,7 +176,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			draws[i], errs[i] = s.ConfirmDraft(group, draft, now)
+			draws[i], errs[i] = s.ConfirmDraft(group, draft, now, nil)
 		}()
 	}
 	workers.Wait()
@@ -209,7 +209,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 	if _, err := s.ByKeyword(group-1, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("keyword matched another group", err)
 	}
-	if _, err := s.ConfirmDraft(group-1, makeDraft(53), now); err != nil {
+	if _, err := s.ConfirmDraft(group-1, makeDraft(53), now, nil); err != nil {
 		t.Fatal("same keyword in another group should be allowed", err)
 	}
 	for uid := int64(1); uid <= 2; uid++ {
@@ -223,7 +223,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 	if _, err := s.Finish(group, r.ID, false, now.Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.ConfirmDraft(group, d, now); err != nil || got.ID == r.ID || got.Keyword != keyword {
+	if got, err := s.ConfirmDraft(group, d, now, nil); err != nil || got.ID == r.ID || got.Keyword != keyword {
 		t.Fatal("settled draw did not release keyword", got, err)
 	}
 }

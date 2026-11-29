@@ -67,7 +67,7 @@ func (s *lotteryStore) CancelDraft(d lotteryDraft) error {
 		d.Chat, d.Owner, d.Source, d.Step, d.Prompt).Scan(&source)
 }
 
-func (s *lotteryStore) ConfirmDraft(group int64, d lotteryDraft, now time.Time) (lotteryRecord, error) {
+func (s *lotteryStore) ConfirmDraft(group int64, d lotteryDraft, now time.Time, approvals map[int64]bool) (lotteryRecord, error) {
 	if d.Step != "preview" || d.Prompt <= 0 || (d.Chat != group && d.Chat != d.Owner) {
 		return lotteryRecord{}, sql.ErrNoRows
 	}
@@ -112,15 +112,13 @@ func (s *lotteryStore) ConfirmDraft(group int64, d lotteryDraft, now time.Time) 
 	if err != nil {
 		return lotteryRecord{}, err
 	}
-	if len(r.Options.Partners) > 0 {
-		var duration int64
-		if r.Deadline > 0 {
-			duration = r.Deadline - now.Unix()
-		}
-		if err = initLotteryPartners(tx, r.ID, r.Options.Partners, duration, d.Prompt); err != nil {
-			return lotteryRecord{}, err
-		}
-		r.Awaiting = true
+	var duration int64
+	if r.Deadline > 0 {
+		duration = r.Deadline - now.Unix()
+	}
+	r.Awaiting, err = initLotteryPublication(tx, r, d.Owner, duration, d.Prompt, approvals)
+	if err != nil {
+		return lotteryRecord{}, err
 	}
 	return r, tx.Commit()
 }

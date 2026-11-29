@@ -21,7 +21,7 @@ func (f *lotteryChatTest) keywordCard(keyword string) testDrawCard {
 	if err := f.b.lotteries.SaveDraft(d, preview); err != nil {
 		f.t.Fatal(err)
 	}
-	r, err := f.b.lotteries.ConfirmDraft(f.b.group, preview, time.Now())
+	r, err := f.b.lotteries.ConfirmDraft(f.b.group, preview, time.Now(), nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}

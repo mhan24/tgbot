@@ -40,6 +40,26 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		} else {
 			text, example = fmt.Sprintf("报满多少人时开奖？请输入 %d 到 10000 之间的整数。", max(2, next.Slots)), "20"
 		}
+	case "pubgroup":
+		text = "发布到哪个群？请发送群地址，例如 https://t.me/examplegroup，也可以填写 @用户名或负数群 ID。在群里操作时请回复本条提示。"
+		buttons = [][]M{{draftButton("使用主群", "pubhome")}}
+		if next.Keyword == "" {
+			buttons[0] = append(buttons[0], draftButton("不发到群", "pubnogroup"))
+		} else {
+			text += "\n口令抽奖需要一个群，供成员发送口令。"
+		}
+	case "pubchannel":
+		text = "发布到哪个频道？请发送频道地址，例如 https://t.me/examplechannel，也可以填写 @用户名、负数频道 ID，或转发该频道的原帖。在群里操作时请回复本条提示。"
+		buttons = [][]M{{draftButton("使用关联频道", "pubconfigured")}}
+		if next.Options.PublishChat != 0 {
+			buttons[0] = append(buttons[0], draftButton("不发到频道", "pubnochannel"))
+		} else {
+			text += "\n你已跳过发布群，请选择一个频道，或返回选择群。"
+		}
+		buttons = append(buttons, []M{draftButton("返回选择群", "pubbackgroup")})
+	case "pubpin":
+		text = publicationSummary(next.Options) + "\n\n要在发布的群和频道置顶报名卡吗？"
+		buttons = [][]M{{draftButton("置顶报名卡", "pubpinyes"), draftButton("不置顶", "pubpinno")}, {draftButton("返回选择频道", "pubbackchannel")}}
 	case "preview":
 		when := "报满 " + strings.TrimSuffix(next.Condition, "人") + " 人时"
 		if next.Mode == "timed" {
@@ -56,12 +76,18 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		if len(next.Options.Prizes) > 0 {
 			prizes = "\n" + lotteryPrizeList(next.Options.Prizes)
 		}
-		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n主群：%s%s",
+		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n报名资格：%s 的成员%s",
 			prizes, next.Slots, entry, when, html.EscapeString(b.groupLabel), lotteryRulesText(lotteryRecord{Options: next.Options}))
+		text += "\n\n" + publicationSummary(next.Options)
+		if next.Options.Pin {
+			text += "\n置顶报名卡：是"
+		} else {
+			text += "\n置顶报名卡：否"
+		}
 		if len(next.Options.Partners) > 0 {
 			text += "\n联合发布（待各方签署）：" + lotteryPartnerList(next.Options.Partners)
 		}
-		buttons = [][]M{{draftButton("确认发布", "publish")}, {draftButton("参与条件与积分", "rules"), draftButton("联合发布", "partners")}, {draftButton("重新填写", "edit"), draftButton("放弃草稿", "discard")}}
+		buttons = [][]M{{draftButton("确认发布", "publish")}, {draftButton("修改发布地址和置顶", "pubedit")}, {draftButton("参与条件与积分", "rules"), draftButton("联合发布", "partners")}, {draftButton("重新填写", "edit"), draftButton("放弃草稿", "discard")}}
 	case "rules":
 		text = "选择要设置的报名条件或积分玩法。修改后可继续添加其他条件。"
 		text += lotteryRulesText(lotteryRecord{Options: next.Options})
@@ -74,7 +100,7 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		text = map[string]string{"minmsg": "每位成员报名之前，活动期间至少要在主群有效发言几次？", "minpoints": "报名至少需要多少历史累计积分？", "invites": "报名要通过专属邀请链接邀请多少位新成员？", "cost": "每次将自己的抽奖权重翻倍，要花费多少积分？"}[next.Step] + "\n输入整数，填 0 可关闭。"
 		example = "5"
 	case "partners":
-		text, example = "请发参与联合发布的群或频道，填写 @用户名 或数字 ID，多个用空格或换行分隔。机器人须在各处拥有发文权限。确认后会生成链接，供对方管理员签署。输入 0 可清空。", "@examplechannel"
+		text, example = "请发送额外参与联合发布的群或频道地址，可填 t.me 链接、@用户名或数字 ID。多个地址用空格或换行分隔，最多 5 个。确认后请将会签链接发给相应管理员。输入 0 可清空。", "@examplechannel"
 	default:
 		return fmt.Errorf("unknown lottery draft step %q", next.Step)
 	}
@@ -102,7 +128,7 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 	chat, owner := num(obj(msg["chat"])["id"]), num(obj(msg["from"])["id"])
 	reply := obj(msg["reply_to_message"])
 	if owner <= 0 || flag(obj(msg["from"])["is_bot"]) || (private && owner != chat) || (!private && reply == nil) ||
-		(reply != nil && num(obj(reply["from"])["id"]) != b.botID) || msg["text"] == nil {
+		(reply != nil && num(obj(reply["from"])["id"]) != b.botID) || (msg["text"] == nil && msg["forward_origin"] == nil) {
 		return false, nil
 	}
 	d, err := b.lotteries.Draft(chat, owner)
@@ -116,6 +142,9 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 		return false, nil
 	}
 	value := strings.TrimSpace(str(msg["text"]))
+	if value == "" && msg["text"] == nil && d.Step != "pubgroup" && d.Step != "pubchannel" {
+		return false, nil
+	}
 	next := d
 	switch d.Step {
 	case "prize":
@@ -157,7 +186,28 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 		if d.Mode != "comments" {
 			_, _, _, _, err = parseLottery([]string{next.Condition, strconv.Itoa(d.Slots), d.Prize}, time.Now())
 		}
-		next.Step = "preview"
+		next.Step = "pubgroup"
+	case "pubgroup", "pubchannel":
+		kind := "group"
+		if d.Step == "pubchannel" {
+			kind = "channel"
+		}
+		if msg["forward_origin"] != nil {
+			source, ok := lotteryForwardedTarget(msg, kind)
+			if !ok {
+				return true, b.promptDraft(d, d, "无法从这条转发确认目标，请直接发送当前步骤所需的地址或数字 ID。")
+			}
+			value = source
+		}
+		var target lotteryTarget
+		target, err = b.resolveLotteryTarget(value, kind)
+		if err == nil {
+			if kind == "group" {
+				next.Options.PublishChat, next.Options.PublishChatLabel, next.Step = target.ID, target.Label, "pubchannel"
+			} else {
+				next.Options.PublishChannel, next.Options.PublishChannelLabel, next.Step = target.ID, target.Label, "pubpin"
+			}
+		}
 	case "minmsg", "minpoints", "invites", "cost":
 		var n int
 		n, err = lotteryNumber(value, 0, 1000000)
@@ -234,6 +284,30 @@ func (b *Bot) draftCallback(q M, action string) error {
 	}
 	next := d
 	switch {
+	case d.Step == "pubgroup" && action == "pubhome":
+		next.Options.PublishChat, next.Options.PublishChatLabel, next.Step = b.group, b.groupLabel, "pubchannel"
+	case d.Step == "pubgroup" && d.Keyword == "" && action == "pubnogroup":
+		next.Options.PublishChat, next.Options.PublishChatLabel, next.Step = 0, "", "pubchannel"
+	case d.Step == "pubchannel" && action == "pubconfigured":
+		target, err := b.resolveLotteryTarget(strconv.FormatInt(b.channel, 10), "channel")
+		if err != nil {
+			return b.draftHint(q, d, err)
+		}
+		next.Options.PublishChannel, next.Options.PublishChannelLabel, next.Step = target.ID, target.Label, "pubpin"
+	case d.Step == "pubchannel" && d.Options.PublishChat != 0 && action == "pubnochannel":
+		next.Options.PublishChannel, next.Options.PublishChannelLabel, next.Step = 0, "", "pubpin"
+	case (d.Step == "pubchannel" && action == "pubbackgroup") || (d.Step == "preview" && action == "pubedit"):
+		next.Step = "pubgroup"
+	case d.Step == "pubpin" && action == "pubbackchannel":
+		next.Step = "pubchannel"
+	case d.Step == "pubpin" && (action == "pubpinyes" || action == "pubpinno"):
+		next.Options.Pin = action == "pubpinyes"
+		if next.Options.Pin {
+			if err := b.checkDraftPins(next.Options); err != nil {
+				return b.draftHint(q, d, err)
+			}
+		}
+		next.Options.PublishSet, next.Step = true, "preview"
 	case d.Step == "entry" && action == "button":
 		next.Step, next.Keyword = "mode", ""
 	case d.Step == "entry" && action == "keyword":
@@ -262,7 +336,16 @@ func (b *Bot) draftCallback(q M, action string) error {
 		if !admin {
 			return b.lotteryReceipt(q, "只有本群管理员可以发布抽奖。")
 		}
-		r, err := b.lotteries.ConfirmDraft(b.group, d, time.Now())
+		if !d.Options.PublishSet {
+			b.lotteryReceipt(q, "请先选择发布地址和置顶方式。")
+			next.Step = "pubgroup"
+			return b.promptDraft(d, next, "")
+		}
+		approvals, err := b.publicationApprovals(d.Options, owner)
+		if err != nil {
+			return b.draftHint(q, d, err)
+		}
+		r, err := b.lotteries.ConfirmDraft(b.group, d, time.Now(), approvals)
 		if errors.Is(err, errLotteryKeywordInUse) {
 			b.lotteryReceipt(q, "口令已被占用")
 			next.Step = "keyword"
@@ -279,20 +362,68 @@ func (b *Bot) draftCallback(q M, action string) error {
 	return b.promptDraft(d, next, "")
 }
 
+func (b *Bot) draftHint(q M, d lotteryDraft, err error) error {
+	b.lotteryReceipt(q, err.Error())
+	return b.promptDraft(d, d, err.Error())
+}
+
 func (b *Bot) deliverConfirmedDraft(q M, d lotteryDraft, r lotteryRecord) error {
 	b.lotteryReceipt(q, fmt.Sprintf("已确认抽奖 #%d", r.ID))
-	if len(r.Options.Partners) > 0 {
-		text, err := b.partnerApprovalText(r)
-		if err != nil {
-			return err
+	var publishErr, pinErr error
+	if !r.Awaiting && r.State == "open" && r.Card == 0 {
+		publishErr = b.publishLottery(r)
+		if r.HasPublicationNotice() && publishErr == nil {
+			var err error
+			r, err = b.lotteries.Get(r.Chat, r.ID)
+			if err != nil {
+				return err
+			}
+			publishErr = b.syncPartnerCards(r, time.Now().Unix())
 		}
-		return b.closeDraftPrompt(d, text)
+		if r.Options.Pin {
+			pinErr = b.syncLotteryPins()
+		}
 	}
-	err := b.closeDraftPrompt(d, fmt.Sprintf("已确认发布抽奖 #%d。发送 /winlist %d 查看进度。", r.ID, r.ID))
-	if r.Card == 0 {
-		return errors.Join(err, b.publishLottery(r))
+	var text string
+	switch {
+	case r.HasPublicationNotice():
+		var err error
+		text, err = b.partnerApprovalText(r)
+		if err != nil {
+			return errors.Join(publishErr, pinErr, err)
+		}
+	case publishErr != nil:
+		text = fmt.Sprintf("抽奖 #%d 的报名卡暂未发出，机器人会自动重试。", r.ID)
+	default:
+		text = fmt.Sprintf("已确认发布抽奖 #%d。发送 /winlist %d 查看进度。", r.ID, r.ID)
 	}
-	return err
+	return errors.Join(publishErr, pinErr, b.closeDraftPrompt(d, text))
+}
+
+func publicationSummary(o lotteryOptions) string {
+	label := func(id int64, name string) string {
+		if id == 0 {
+			return "不发布"
+		}
+		if name == "" {
+			return strconv.FormatInt(id, 10)
+		}
+		return html.EscapeString(name)
+	}
+	return "发布群：" + label(o.PublishChat, o.PublishChatLabel) + "\n发布频道：" + label(o.PublishChannel, o.PublishChannelLabel)
+}
+
+func (b *Bot) checkDraftPins(o lotteryOptions) error {
+	seen := map[int64]bool{}
+	for _, chat := range append([]int64{o.PublishChat, o.PublishChannel}, o.Partners...) {
+		if chat != 0 && !seen[chat] {
+			if err := b.validateLotteryPin(chat); err != nil {
+				return err
+			}
+			seen[chat] = true
+		}
+	}
+	return nil
 }
 
 func lotteryNumber(value string, low, high int) (int, error) {

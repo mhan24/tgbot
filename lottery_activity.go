@@ -88,12 +88,13 @@ func (s *lotteryStore) recordActivity(chat, uid, msgID, at int64, text string) e
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO lottery_speakers(lottery,uid,messages)
-		SELECT id,?,1 FROM lotteries WHERE chat=? AND card<? AND `+activityOpen+`
-		AND json_extract(options,'$.MinMessages')>0 ON CONFLICT(lottery,uid) DO UPDATE SET messages=messages+1`, uid, chat, msgID, at); err != nil {
+		SELECT id,?,1 FROM lotteries WHERE chat=? AND (CASE WHEN `+lotteryCardChatSQL+`=chat THEN card<? ELSE published_at>0 AND published_at<=? END) AND `+activityOpen+`
+		AND json_extract(options,'$.MinMessages')>0 ON CONFLICT(lottery,uid) DO UPDATE SET messages=messages+1`, uid, chat, msgID, at, at); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE lotteries SET comments=comments+1, shown_count=-1
-		WHERE chat=? AND card<? AND comment_target>0 AND `+activityOpen, chat, msgID, at); err != nil {
+		WHERE chat=? AND (CASE WHEN `+lotteryCardChatSQL+`=chat THEN card<? ELSE published_at>0 AND published_at<=? END)
+		AND comment_target>0 AND `+activityOpen, chat, msgID, at, at); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -210,8 +211,8 @@ func (b *Bot) lotteryActivityCallback(q M) error {
 	if err != nil {
 		return err
 	}
-	valid := chat == r.Chat && card == r.Card
-	if !valid && chat != r.Chat {
+	valid := chat == r.PublicationChat() && card == r.Card
+	if !valid {
 		valid, err = b.lotteries.PartnerCard(r.Chat, r.ID, chat, card)
 		if err != nil {
 			return err

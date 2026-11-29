@@ -76,6 +76,13 @@ func (f *lotteryChatTest) wizardChoose(chat int64, label string) {
 	f.wizardClick(chat, 1, id, wizardButton(message, label))
 }
 
+func (f *lotteryChatTest) chooseHomePublication(chat int64) {
+	f.t.Helper()
+	f.wizardChoose(chat, "使用主群")
+	f.wizardChoose(chat, "不发到频道")
+	f.wizardChoose(chat, "不置顶")
+}
+
 func (f *lotteryChatTest) wizardPublished(want int) {
 	f.t.Helper()
 	var count int
@@ -166,6 +173,7 @@ func TestLotteryWizard(t *testing.T) {
 				_, conditionPrompt = f.wizardPrompt(chat)
 			}
 			reply(conditionPrompt, tc.condition)
+			f.chooseHomePublication(chat)
 			preview, previewID := f.wizardPrompt(chat)
 			if !strings.Contains(str(preview["text"]), "礼盒 &lt;双人份&gt;") {
 				t.Fatalf("preview did not show the escaped prize: %v", preview["text"])
@@ -211,6 +219,7 @@ func TestLotteryWizard(t *testing.T) {
 				mode, modePrompt = f.wizardPrompt(chat)
 				f.wizardClick(chat, 1, modePrompt, wizardButton(mode, "定时"))
 				f.command(1, chat, "30")
+				f.chooseHomePublication(chat)
 				preview, previewID = f.wizardPrompt(chat)
 				publish = wizardButton(preview, "发布")
 			}
@@ -249,6 +258,7 @@ func TestLotteryWizardKeywordConflict(t *testing.T) {
 		f.command(1, 1, "  好运 <VIP>  ")
 		f.wizardChoose(1, "满员开奖")
 		f.command(1, 1, "10")
+		f.chooseHomePublication(1)
 		preview, _ := f.wizardPrompt(1)
 		if !strings.Contains(str(preview["text"]), "<code>好运 &lt;VIP&gt;</code>") {
 			t.Fatalf("preview missing exact escaped keyword: %v", preview["text"])
@@ -308,6 +318,7 @@ func TestLotteryWizardRetryPublishing(t *testing.T) {
 	mode, prompt := f.wizardPrompt(1)
 	f.wizardClick(1, 1, prompt, wizardButton(mode, "定时"))
 	f.command(1, 1, "30")
+	f.chooseHomePublication(1)
 	preview, prompt := f.wizardPrompt(1)
 	confirm := M{"update_id": f.seq + 1, "callback_query": M{
 		"id": "confirm", "from": M{"id": 1}, "data": wizardButton(preview, "发布"),
