@@ -26,6 +26,7 @@ type Bot struct {
 	ads                                            *AdGuard
 	exchange                                       *Exchange
 	bin                                            *BinLookup
+	lotteries                                      *lotteryStore
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
 	permissions                                    M
@@ -92,6 +93,9 @@ CREATE INDEX IF NOT EXISTS audit_at ON audit(at);`)
 		return nil, err
 	}
 	if b.bin, err = NewBinLookup(db); err != nil {
+		return nil, err
+	}
+	if b.lotteries, err = newLotteryStore(db); err != nil {
 		return nil, err
 	}
 	b.ai = newAI(cfg)
@@ -225,6 +229,7 @@ func (b *Bot) status() string {
 
 func (b *Bot) helpText() string {
 	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
+	text += "<b>群抽奖</b>\n/create — 管理员发起抽奖，成员点击群内卡片报名\n/winlist — 查看进度或中奖名单\n/cancel 编号 — 管理员取消抽奖\n\n"
 	if b.ads.Enabled() {
 		text += "<b>广告检查</b>\n群消息会自动检查，判定为广告的消息会被删除并警告；累计 3 次警告将被移出本群。\n/whitelist — 广告白名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
 	}
@@ -243,6 +248,9 @@ func (b *Bot) commandName(message M) string {
 }
 
 func (b *Bot) handle(update M) error {
+	if query := obj(update["callback_query"]); query != nil {
+		return b.lotteryCallback(query)
+	}
 	if req := obj(update["chat_join_request"]); req != nil {
 		if num(obj(req["chat"])["id"]) != b.group {
 			return nil
@@ -337,6 +345,8 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 	}
 	switch name {
+	case "/create", "/winlist", "/cancel":
+		return b.lotteryCommand(msg, name, strings.Fields(str(msg["text"]))[1:])
 	case "/rate", "/bin":
 		now := time.Now()
 		if len(b.toolLast) > 500 {
@@ -364,6 +374,10 @@ func (b *Bot) message(msg M, private bool) error {
 	case "/whitelist", "/clearwarn":
 		return b.ads.Command(msg, name)
 	case "":
+		reply := obj(msg["reply_to_message"])
+		if b.botID > 0 && num(obj(reply["from"])["id"]) == b.botID && str(reply["text"]) == lotteryUsage {
+			return b.lotteryCommand(msg, "/create", strings.Fields(str(msg["text"])))
+		}
 		if !private {
 			if question, ok := b.chatAI.MentionQuestion(msg); ok {
 				return b.chatAI.Reply(msg, question)
