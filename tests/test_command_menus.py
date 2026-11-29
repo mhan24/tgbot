@@ -1,12 +1,24 @@
 # coding: utf-8
 """命令菜单维护脚本：只同步命令表内的说明，下线命令从菜单移除。"""
+import sqlite3
 import unittest
 from unittest.mock import patch
 
 from scripts import update_commands
+from settings import read_settings
 
 
 class MenuTests(unittest.TestCase):
+    def setUp(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        read_settings(db)
+        db.executemany('INSERT INTO settings VALUES (?, ?)', [('TELEGRAM_BOT_TOKEN', 'fake'),
+                                                              ('GROUP_ID', '-1')])
+        self.enter_db = patch.object(update_commands, 'open_database', return_value=db)
+        self.enter_db.start()
+        self.addCleanup(self.enter_db.stop)
+
     def test_retired_commands_are_removed_and_timeout_is_retried(self):
         menus, calls, first = {}, [], [True]
 
@@ -31,8 +43,6 @@ class MenuTests(unittest.TestCase):
             raise AssertionError(method)
 
         with patch.object(update_commands, 'API') as api, \
-                patch.object(update_commands, 'config',
-                             return_value={'TELEGRAM_BOT_TOKEN': 'fake', 'GROUP_ID': '-1'}), \
                 patch.object(update_commands.time, 'sleep') as sleep, \
                 patch('builtins.print'):
             api.return_value.call.side_effect = api_call
@@ -48,8 +58,6 @@ class MenuTests(unittest.TestCase):
 
     def test_repeated_failure_stops_without_writing_menus(self):
         with patch.object(update_commands, 'API') as api, \
-                patch.object(update_commands, 'config',
-                             return_value={'TELEGRAM_BOT_TOKEN': 'fake', 'GROUP_ID': '-1'}), \
                 patch.object(update_commands.time, 'sleep') as sleep:
             api.return_value.call.side_effect = TimeoutError('unavailable')
             with self.assertRaises(TimeoutError):

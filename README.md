@@ -2,20 +2,25 @@
 
 管理单个 Telegram 群的机器人，支持入群验证、广告审核和 AI 问答。申请入群时，机器人会私聊发送验证卡。直接进群的成员会先被禁言，再通过群里的卡片进入私聊。成员关注关联频道后，从私聊卡片打开验证页，答对一道加减法题并通过 Cloudflare Turnstile，机器人就会批准申请或恢复发言。答错可以重试，验证超时后可以重新申请。
 
-机器人使用 Python 标准库，通过长轮询接收 Telegram 更新。SQLite 保存验证进度、广告警告和操作记录。
+机器人使用 Python 标准库，通过长轮询接收 Telegram 更新。机器人配置保存在 SQLite 的 `settings` 表中，与验证进度、广告警告和操作记录共用一个数据库。
 
 ## 用 Docker Compose 部署
 
-准备 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本、一个 Telegram 机器人和一个能提供公网 HTTPS 的域名。首次部署时，在项目根目录创建配置文件。
+准备 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本，以及验证页使用的公网 HTTPS 域名。以下命令在项目根目录执行。
 
-```sh
-umask 077
-cp -n .env.example .env
-```
+1. **准备 Telegram 和 Turnstile。** 从 BotFather 获取机器人 token，将机器人设为关联频道和目标群的管理员，在群内授予删除消息、限制成员和邀请用户的权限。记下群和频道的数字 ID。在 Cloudflare Turnstile 的 Managed 小组件中添加验证页域名，取得 Site Key 和 Secret Key。
 
-1. **配置 Telegram。** 从 BotFather 获取 `TELEGRAM_BOT_TOKEN`。将机器人设为关联频道和目标群的管理员，并在群内授予删除消息、限制成员、邀请用户的权限。在 `.env` 中把 `GROUP_ID`、`CHANNEL_ID` 换成自己的数字 ID，同时更新 `TELEGRAM_GROUP` 和 `TELEGRAM_CHANNEL`。私有频道可以用 `TELEGRAM_CHANNEL_URL` 指定验证卡上的关注链接。
-2. **配置 Turnstile。** 在 Cloudflare 的 Managed 小组件中，将验证页的域名加入允许列表。把 Site Key 和 Secret Key 分别填入 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，再将 `TURNSTILE_URL` 设为完整的公网 HTTPS 地址，例如 `https://shop.example.com/tg-verify`。机器人发卡时会自动附上本次验证的标识。
-3. **接入 HTTPS。** 让反向代理把验证路径的 GET 和 POST 请求转发给机器人，保留路径和查询参数。下例适用于直接运行在宿主机上的 Caddy，路径需与 `TURNSTILE_URL` 一致。
+2. **创建数据目录，录入配置。** 在 Linux 上运行以下命令。按提示输入 token、群和频道 ID、验证页完整 HTTPS 地址及 Turnstile 的 Site Key 和 Secret Key。要在验证卡上显示关注频道的按钮，可填频道的 `@用户名` 或私有频道邀请链接。在终端输入 token 和 Secret Key 时不会回显。
+
+   ```sh
+   sudo install -d -m 0700 -o 10001 -g 10001 ./data
+   docker compose build
+   docker compose run --rm bot --configure
+   ```
+
+   配置写入 `./data/bot.sqlite3` 的 `settings(key, value)` 表。库里含有机器人 token 和 API 密钥，请仅允许容器用户和主机管理员访问数据目录。重建容器后会继续使用这份数据库。
+
+3. **接入 HTTPS。** 默认情况下，验证页发布在宿主机的 `127.0.0.1:8787`。例如，验证页地址填的是 `https://shop.example.com/tg-verify`，在该域名的宿主机 Caddy 配置中加入以下规则。代理需保留 GET、POST 请求的路径和查询参数。
 
    ```caddyfile
    handle /tg-verify {
@@ -23,33 +28,37 @@ cp -n .env.example .env
    }
    ```
 
-   容器内监听 `0.0.0.0:8787`。Compose 默认把它发布到宿主机的 `127.0.0.1:8787`，宿主地址和端口由 `TURNSTILE_BIND` 和 `TURNSTILE_PORT` 指定。如果 Caddy 也在容器里，将 `TURNSTILE_BIND` 设为 Caddy 可达的宿主私有网桥地址，并在 `reverse_proxy` 中使用该地址与宿主端口。若站点默认禁止 iframe 嵌入，让验证路径允许 Telegram 网页版打开页面。
+   如果反向代理也在容器里，可在 `compose.override.yaml` 中用 `ports: !override` 把宿主机的绑定地址改为代理可达的私有网桥地址，该语法需要 Compose 2.24.4 或更高版本。根据主机需要，也可在此文件里调整 `services.bot.user` 和数据卷的宿主路径，容器内挂载点保持 `/var/lib/tgbot`。若站点限制 iframe 嵌入，请允许 Telegram 网页版打开验证页。
 
-4. **准备数据目录并检查配置。** Compose 默认把宿主机的 `./data` 挂载到容器内的 `/var/lib/tgbot`，SQLite 文件为 `bot.sqlite3`。在 Linux 上执行以下命令，让容器用户有权写入数据，然后构建镜像并检查 Telegram 配置。
-
-   ```sh
-   sudo install -d -m 0700 -o 10001 -g 10001 ./data
-   docker compose build
-   docker compose run --rm --no-deps bot --check
-   ```
-
-   自定义数据目录时，在 `.env` 设置 `TGBOT_DATA_DIR`。要使用其他用户运行容器，同时设置 `TGBOT_UID`、`TGBOT_GID`，并在上面的目录命令中使用对应的路径和数字 ID。
-
-5. **启动机器人。** 在检查结果中核对机器人、群和频道，确认显示 `webhook=-`。同一 token 只运行一个长轮询实例。
+4. **检查并启动。** 运行检查后，核对机器人、群和频道，确认显示 `webhook=-`，再启动服务。同一个 token 只运行一个长轮询实例。
 
    ```sh
+   docker compose run --rm bot --check
    docker compose up -d
    docker compose ps
-   docker compose logs -f bot
    ```
 
-   用普通成员账号提交入群申请，关注频道，从机器人私聊里的验证卡打开页面并完成验证，确认申请获批。验证页会校验 Telegram 提供的身份签名，需要在 Telegram 中打开。
+   用普通成员账号提交入群申请，关注频道，从 Telegram 私聊验证卡打开页面并完成验证，确认申请获批。运行 `docker compose logs -f bot` 可以查看日志。
 
-更新代码后运行 `docker compose up -d --build`。只改了 `.env` 时，运行 `docker compose up -d` 应用配置。重建容器后，机器人继续使用挂载目录中的 SQLite 数据。
+## 修改配置
 
-**更新已有数据库时**，如果 `verification` 表仍有 `question`、`answer`、`options` 和 `attempts` 四列，先停止机器人，在 SQLite 中删除这四列，再启动新版。其余列保存当前验证进度和重试状态，须保留。验证表结构不匹配时，机器人会在启动时报告差异。
+用 `--configure` 指定要修改的配置项。例如，要启用 AI 问答并设置模型，运行以下命令，按提示输入密钥和模型名，然后重启机器人加载新值。
 
-验证限时由 `VERIFY_SECONDS` 控制，默认 240 秒。完整配置见 [.env.example](.env.example)。将密钥保存在已被 Git 忽略的 `.env` 中。
+```sh
+docker compose run --rm bot --configure AI_API_KEY AI_MODEL
+docker compose restart bot
+```
+
+直接按回车保留已存的值，输入单个 `-` 可以清除选填项。以下选项可按需设置。
+
+| 功能 | 配置项 |
+| --- | --- |
+| 验证卡 | `VERIFY_SECONDS` 控制验证时限，默认 240 秒。`TELEGRAM_GROUP` 设置群显示名称，`TELEGRAM_CHANNEL` 设置关注频道链接。 |
+| AI 问答 | `AI_API_KEY`、`AI_API_BASE`、`AI_MODEL` 设置密钥、接口地址和模型，`AI_TIMEOUT` 设置超时秒数，`AI_PROMPT`、`AI_THINKING_STICKER` 可自定义提示词和等待贴纸。 |
+| 联网搜索 | `EXA_API_KEY` 启用 Exa 搜索。 |
+| 广告审核 | `TYPESAFE_API_KEY` 启用 TypeSafe 判断，`TYPESAFE_MODEL` 选择模型，`AD_THRESHOLD` 控制广告判定阈值。 |
+
+更新代码后，运行 `docker compose up -d --build`。如果已有数据库的 `verification` 表还含有 `question`、`answer`、`options`、`attempts` 四列，须先停机，在 SQLite 中删除这四列。其余列保存验证进度和重试状态。
 
 ## 群内使用
 
@@ -72,4 +81,4 @@ Python 3.9 或更高版本可以直接运行测试。测试使用模拟的 Teleg
 python3 -m unittest discover -q
 ```
 
-如需前台调试，用开发用机器人的 token 配好 `.env`，先运行 `python3 bot.py --check`，再运行 `python3 bot.py`。
+如需前台调试，为开发用机器人准备独立的数据目录，完成首次配置后运行 `docker compose up bot`。

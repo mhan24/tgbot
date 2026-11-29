@@ -1,6 +1,6 @@
 .env
 .env.*
-!.env.example
+/compose.override.yaml
 __pycache__/
 *.pyc
 *.sqlite3*

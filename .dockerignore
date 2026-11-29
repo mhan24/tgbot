@@ -6,6 +6,7 @@
 !botapi.py
 !exchange.py
 !httpjson.py
+!settings.py
 !turnstile.py
 !verification.py
 !scripts/

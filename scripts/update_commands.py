@@ -1,26 +1,27 @@
 """按 command_descriptions.json 刷新已有 Telegram 菜单说明；不发送任何群消息。
 
-在生产主机运行：python3 /opt/tgbot/scripts/update_commands.py
+在项目目录运行 docker compose exec bot python scripts/update_commands.py。
 命令处理函数仍然自己负责权限校验；本脚本只维护菜单文案。
 """
 import json
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
-# 导入 bot 之前就关掉字节码缓存，否则会在 /opt/tgbot 下留一个 __pycache__。
 sys.dont_write_bytecode = True
-from bot import config
 from botapi import API
+from settings import open_database, read_settings
 
 
 def main():
     descriptions = json.loads(Path(__file__).with_name('command_descriptions.json').read_text())
-    cfg = config(str(BASE / '.env'))
+    with closing(open_database()) as db:
+        cfg = read_settings(db)
     api = API(cfg['TELEGRAM_BOT_TOKEN'])
-    group = int(cfg.get('GROUP_ID') or -1003014905211)
+    group = int(cfg['GROUP_ID'])
 
     def call(method, **kwargs):
         # 重试临时失败，不把凭据写进日志。
