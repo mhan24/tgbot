@@ -106,6 +106,8 @@ docker compose restart bot
 
 各处报名卡共用报名名单和开奖结果。按钮报名可直接在任一发布位置操作，口令报名要在发出报名卡的群内发送口令。报名者须为主群成员，发言和邀请也在主群统计。
 
+**开奖提醒。** 开奖后，机器人会在发过报名卡的群和频道各发一条新消息，列出中奖者和对应奖品。无人中奖时也会公布结果。原报名卡会同步更新，成员还可以私聊机器人发送 `/winlist 编号` 查询。手机是否弹出通知取决于成员的 Telegram 和设备设置。
+
 参考 [@Lottery8Bot 的玩法说明](https://t.me/TGLottery8/50)、[创建时填写群和频道链接](https://t.me/TGLottery8/143)、[发言与积分条件](https://t.me/TGLottery8/44)、[邀请玩法](https://t.me/TGLottery8/55)、[喜+1 加权](https://t.me/TGLottery8/133) 和 [多方签署流程](https://t.me/TGLottery8/57)。
 
 ## 本地开发与测试

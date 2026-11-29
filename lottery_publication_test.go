@@ -106,7 +106,7 @@ func TestPublishOnlyToSelectedChannel(t *testing.T) {
 			found = true
 		}
 	}
-	if !found || len(a.posts[f.b.group]) != 0 {
+	if !found || len(a.posts[f.b.group]) != 0 || len(a.posts[a.channel]) != 2 || !strings.Contains(str(a.posts[a.channel][1]["text"]), "member33") {
 		t.Fatal("settled card went to wrong place")
 	}
 }

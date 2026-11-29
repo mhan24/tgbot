@@ -220,17 +220,19 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 		t.Fatal("failed result edit was marked successful")
 	}
 	first := f.finalCard(card, "中奖名单")
-	if len(f.api.requests["sendMessage"]) != sent {
-		t.Fatal("temporary edit failure published a replacement card")
+	notices := f.api.requests["sendMessage"][sent:]
+	if len(notices) != 1 || notices[0]["reply_markup"] != nil || num(notices[0]["chat_id"]) != f.b.group || !strings.Contains(str(notices[0]["text"]), "tg://user?id=") {
+		t.Fatal("the result notice must still reach the group when the original card cannot be edited", notices)
 	}
 
 	f.api.errors["editMessageText"] = &APIError{Code: 400, Description: "Bad Request: message to edit not found"}
+	beforeReplacement := len(f.api.requests["sendMessage"])
 	f.tick()
 	sends, edits := f.api.requests["sendMessage"], f.api.requests["editMessageText"][edited:]
-	if len(edits) != 2 || edits[1]["text"] != first || len(sends) != sent+1 || sends[sent]["text"] != first || sends[sent]["chat_id"] != f.b.group {
+	if len(edits) != 2 || edits[1]["text"] != first || len(sends) != beforeReplacement+1 || sends[beforeReplacement]["text"] != first || sends[beforeReplacement]["chat_id"] != f.b.group {
 		t.Fatal("retry did not publish the original winners once in the group")
 	}
-	bound, err := f.b.lotteries.ByCard(f.b.group, int64(sent+1))
+	bound, err := f.b.lotteries.ByCard(f.b.group, int64(beforeReplacement+1))
 	if err != nil || strconv.FormatInt(bound.ID, 10) != card.id || bound.State != "drawn" || len(bound.Winners) != 1 {
 		t.Fatalf("replacement card was not bound to the finished draw: %+v, %v", bound, err)
 	}
