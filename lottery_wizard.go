@@ -21,7 +21,7 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 	var buttons [][]M
 	switch next.Step {
 	case "prize":
-		text, example = "想抽什么奖品？请发奖品名称。\n随时发送 /cancel 可放弃草稿。", "月卡"
+		text, example = "想抽什么奖品？单种奖品直接发名称。多种奖品每行填一种，例如：\n月卡 × 2\n年卡 × 1\n随时发送 /cancel 可放弃草稿。", "月卡"
 	case "slots":
 		text, example = "要抽几位中奖者？请输入 1 到 20 之间的整数。", "2"
 	case "entry":
@@ -31,10 +31,12 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		text, example = "请发一个报名口令。成员在群里单独发送这句口令即可报名。", "好运来"
 	case "mode":
 		text = "什么时候开奖？"
-		buttons = [][]M{{draftButton("定时开奖", "timed"), draftButton("满员开奖", "count")}, {draftButton("放弃草稿", "discard")}}
+		buttons = [][]M{{draftButton("定时开奖", "timed"), draftButton("满员开奖", "count")}, {draftButton("留言达量开奖", "comments"), draftButton("放弃草稿", "discard")}}
 	case "condition":
 		if next.Mode == "timed" {
 			text, example = "发布多久后开奖？直接发数字表示分钟，也可以发 2h（两小时）或 1d（一天）。", "30"
+		} else if next.Mode == "comments" {
+			text, example = "主群累计多少条有效留言后开奖？请输入 1 至 1000000。报名口令和命令不计入。", "100"
 		} else {
 			text, example = fmt.Sprintf("报满多少人时开奖？请输入 %d 到 10000 之间的整数。", max(2, next.Slots)), "20"
 		}
@@ -43,14 +45,36 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		if next.Mode == "timed" {
 			units := strings.NewReplacer("m", " 分钟", "h", " 小时", "d", " 天")
 			when = "发布 " + units.Replace(next.Condition) + "后"
+		} else if next.Mode == "comments" {
+			when = fmt.Sprintf("主群达到 %d 条有效留言时", next.Options.CommentTarget)
 		}
 		entry := "点击报名按钮"
 		if next.Keyword != "" {
 			entry = "在群里发送口令 <code>" + html.EscapeString(next.Keyword) + "</code>"
 		}
-		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n发布到：%s",
-			html.EscapeString(next.Prize), next.Slots, entry, when, html.EscapeString(b.groupLabel))
-		buttons = [][]M{{draftButton("确认发布", "publish")}, {draftButton("重新填写", "edit"), draftButton("放弃草稿", "discard")}}
+		prizes := html.EscapeString(next.Prize)
+		if len(next.Options.Prizes) > 0 {
+			prizes = "\n" + lotteryPrizeList(next.Options.Prizes)
+		}
+		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n主群：%s%s",
+			prizes, next.Slots, entry, when, html.EscapeString(b.groupLabel), lotteryRulesText(lotteryRecord{Options: next.Options}))
+		if len(next.Options.Partners) > 0 {
+			text += "\n联合发布（待各方签署）：" + lotteryPartnerList(next.Options.Partners)
+		}
+		buttons = [][]M{{draftButton("确认发布", "publish")}, {draftButton("参与条件与积分", "rules"), draftButton("联合发布", "partners")}, {draftButton("重新填写", "edit"), draftButton("放弃草稿", "discard")}}
+	case "rules":
+		text = "选择要设置的报名条件或积分玩法。修改后可继续添加其他条件。"
+		text += lotteryRulesText(lotteryRecord{Options: next.Options})
+		subscribe := "开启频道关注要求"
+		if next.Options.RequireChannel {
+			subscribe = "关闭频道关注要求"
+		}
+		buttons = [][]M{{draftButton("个人发言门槛", "minmsg"), draftButton("历史积分门槛", "minpoints")}, {draftButton("邀请新成员", "invites"), draftButton("消耗积分加权", "cost")}, {draftButton(subscribe, "channel"), draftButton("返回预览", "preview")}}
+	case "minmsg", "minpoints", "invites", "cost":
+		text = map[string]string{"minmsg": "每位成员报名之前，活动期间至少要在主群有效发言几次？", "minpoints": "报名至少需要多少历史累计积分？", "invites": "报名要通过专属邀请链接邀请多少位新成员？", "cost": "每次将自己的抽奖权重翻倍，要花费多少积分？"}[next.Step] + "\n输入整数，填 0 可关闭。"
+		example = "5"
+	case "partners":
+		text, example = "请发参与联合发布的群或频道，填写 @用户名 或数字 ID，多个用空格或换行分隔。机器人须在各处拥有发文权限。确认后会生成链接，供对方管理员签署。输入 0 可清空。", "@examplechannel"
 	default:
 		return fmt.Errorf("unknown lottery draft step %q", next.Step)
 	}
@@ -95,8 +119,17 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 	next := d
 	switch d.Step {
 	case "prize":
-		next.Prize, err = lotteryPrize(value)
-		next.Step = "slots"
+		if isLotteryPrizeList(value) {
+			next.Options.Prizes, err = parseLotteryPrizes(value)
+			if err == nil {
+				next.Prize = next.Options.Prizes[0].Name
+				next.Slots = lotteryPrizeSlots(next.Options.Prizes)
+				next.Step = "entry"
+			}
+		} else {
+			next.Prize, err = lotteryPrizeName(value)
+			next.Step = "slots"
+		}
 	case "slots":
 		next.Slots, err = lotterySlots(value)
 		next.Step = "entry"
@@ -107,7 +140,10 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 			next.Step = "preview"
 		}
 	case "condition":
-		if d.Mode == "count" {
+		if d.Mode == "comments" {
+			next.Options.CommentTarget, err = lotteryNumber(value, 1, 1000000)
+			next.Condition = strconv.Itoa(next.Options.CommentTarget) + "条"
+		} else if d.Mode == "count" {
 			next.Condition = strings.TrimSuffix(value, "人") + "人"
 		} else {
 			next.Condition = strings.ToLower(value)
@@ -118,7 +154,29 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 				next.Condition += "m"
 			}
 		}
-		_, _, _, _, err = parseLottery([]string{next.Condition, strconv.Itoa(d.Slots), d.Prize}, time.Now())
+		if d.Mode != "comments" {
+			_, _, _, _, err = parseLottery([]string{next.Condition, strconv.Itoa(d.Slots), d.Prize}, time.Now())
+		}
+		next.Step = "preview"
+	case "minmsg", "minpoints", "invites", "cost":
+		var n int
+		n, err = lotteryNumber(value, 0, 1000000)
+		switch d.Step {
+		case "minmsg":
+			next.Options.MinMessages = n
+		case "minpoints":
+			next.Options.MinPoints = n
+		case "invites":
+			next.Options.MinInvites = n
+		case "cost":
+			next.Options.PointCost = n
+		}
+		next.Step = "rules"
+	case "partners":
+		next.Options.Partners = nil
+		if value != "0" {
+			next.Options.Partners, err = b.resolveLotteryPartners(value)
+		}
 		next.Step = "preview"
 	default:
 		return false, nil
@@ -127,6 +185,21 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 		return true, b.promptDraft(d, d, err.Error())
 	}
 	return true, b.promptDraft(d, next, "")
+}
+
+func isLotteryPrizeList(value string) bool {
+	if strings.Contains(value, "\n") {
+		return true
+	}
+	_, count, found := strings.Cut(value, "×")
+	if !found {
+		_, count, found = strings.Cut(value, "*")
+	}
+	if !found {
+		return false
+	}
+	_, err := strconv.Atoi(strings.TrimSpace(count))
+	return err == nil
 }
 
 func (b *Bot) draftCallback(q M, action string) error {
@@ -165,8 +238,14 @@ func (b *Bot) draftCallback(q M, action string) error {
 		next.Step, next.Keyword = "mode", ""
 	case d.Step == "entry" && action == "keyword":
 		next.Step = "keyword"
-	case d.Step == "mode" && (action == "timed" || action == "count"):
+	case d.Step == "mode" && (action == "timed" || action == "count" || action == "comments"):
 		next.Step, next.Mode = "condition", action
+	case d.Step == "preview" && (action == "rules" || action == "partners"):
+		next.Step = action
+	case d.Step == "rules" && (action == "minmsg" || action == "minpoints" || action == "cost" || action == "invites" || action == "preview"):
+		next.Step = action
+	case d.Step == "rules" && action == "channel":
+		next.Options.RequireChannel = !d.Options.RequireChannel
 	case d.Step == "preview" && action == "edit":
 		next = lotteryDraft{Chat: d.Chat, Owner: d.Owner, Source: d.Source, Step: "prize"}
 	case (d.Step == "entry" || d.Step == "preview" || d.Step == "mode") && action == "discard":
@@ -202,11 +281,26 @@ func (b *Bot) draftCallback(q M, action string) error {
 
 func (b *Bot) deliverConfirmedDraft(q M, d lotteryDraft, r lotteryRecord) error {
 	b.lotteryReceipt(q, fmt.Sprintf("已确认抽奖 #%d", r.ID))
+	if len(r.Options.Partners) > 0 {
+		text, err := b.partnerApprovalText(r)
+		if err != nil {
+			return err
+		}
+		return b.closeDraftPrompt(d, text)
+	}
 	err := b.closeDraftPrompt(d, fmt.Sprintf("已确认发布抽奖 #%d。发送 /winlist %d 查看进度。", r.ID, r.ID))
 	if r.Card == 0 {
 		return errors.Join(err, b.publishLottery(r))
 	}
 	return err
+}
+
+func lotteryNumber(value string, low, high int) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < low || n > high {
+		return 0, fmt.Errorf("请输入 %d 到 %d 之间的整数。", low, high)
+	}
+	return n, nil
 }
 
 func (b *Bot) closeDraftPrompt(d lotteryDraft, text string) error {

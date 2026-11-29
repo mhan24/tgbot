@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestLotteryDraftScopeAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	s = testLotteryStore(t, path)
-	if got, err := s.StartDraft(group, admin, 8); got != next || err != nil {
+	if got, err := s.StartDraft(group, admin, 8); !reflect.DeepEqual(got, next) || err != nil {
 		t.Fatal("replayed /create reset the draft after restart", got, err)
 	}
 	current, err := s.StartDraft(group, admin, 18)
@@ -187,7 +188,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 		t.Fatalf("expected exactly one keyword reservation, got %v, %v", draws, errs)
 	}
 	d := drafts[conflict]
-	if remaining, err := s.Draft(d.Chat, d.Owner); remaining != d || err != nil {
+	if remaining, err := s.Draft(d.Chat, d.Owner); !reflect.DeepEqual(remaining, d) || err != nil {
 		t.Fatal("conflict did not leave the preview editable", remaining, err)
 	}
 	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {

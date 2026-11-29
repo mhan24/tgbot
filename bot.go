@@ -229,7 +229,7 @@ func (b *Bot) status() string {
 
 func (b *Bot) helpText() string {
 	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
-	text += "<b>群抽奖</b>\n/create — 创建按钮或口令抽奖，预览后确认发布（管理员）\n/winlist — 查看进度或中奖名单\n/cancel — 放弃当前草稿；/cancel 编号 可取消已发布的抽奖\n\n"
+	text += "<b>群抽奖</b>\n/create — 创建抽奖，可设多奖品、报名条件、开奖方式和联合发布（管理员）\n/points — 查看发言积分和可用余额\n/winlist — 查看进度或中奖名单\n/cancel — 放弃当前草稿；/cancel 编号 可取消已发布的抽奖\n\n"
 	if b.ads.Enabled() {
 		text += "<b>广告检查</b>\n群消息会自动检查，判定为广告的消息会被删除并警告；累计 3 次警告将被移出本群。\n/whitelist — 广告白名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
 	}
@@ -249,6 +249,13 @@ func (b *Bot) commandName(message M) string {
 
 func (b *Bot) handle(update M) error {
 	if query := obj(update["callback_query"]); query != nil {
+		data := str(query["data"])
+		if strings.HasPrefix(data, "sign:") {
+			return b.partnerCallback(query)
+		}
+		if strings.HasPrefix(data, "lottery:boost:") {
+			return b.lotteryActivityCallback(query)
+		}
 		if action, ok := strings.CutPrefix(str(query["data"]), draftButtonPrefix); ok {
 			return b.draftCallback(query, action)
 		}
@@ -257,6 +264,9 @@ func (b *Bot) handle(update M) error {
 	if req := obj(update["chat_join_request"]); req != nil {
 		if num(obj(req["chat"])["id"]) != b.group {
 			return nil
+		}
+		if err := b.lotteryReferralRequest(req); err != nil {
+			return err
 		}
 		user := obj(req["from"])
 		chat := num(req["user_chat_id"])
@@ -268,6 +278,9 @@ func (b *Bot) handle(update M) error {
 	if event := obj(update["chat_member"]); event != nil {
 		if num(obj(event["chat"])["id"]) != b.group {
 			return nil
+		}
+		if err := b.lotteryMembershipEvent(event); err != nil {
+			return err
 		}
 		old, newMember := obj(event["old_chat_member"]), obj(event["new_chat_member"])
 		user := obj(newMember["user"])
@@ -295,7 +308,14 @@ func (b *Bot) handle(update M) error {
 		return b.message(msg, true)
 	}
 	if num(chat["id"]) != b.group {
-		return nil
+		if msg == nil {
+			return nil
+		}
+		if handled, err := b.partnerKeywordMessage(msg); handled || err != nil {
+			return err
+		}
+		_, err := b.lotteryBoostMessage(msg)
+		return err
 	}
 	return b.message(msg, false)
 }
@@ -344,6 +364,12 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 		words := strings.Fields(str(msg["text"]))
 		if len(words) == 2 && uid == chat {
+			if strings.HasPrefix(words[1], "sign_") {
+				return b.partnerStart(msg, words[1])
+			}
+			if handled, err := b.lotteryActivityStart(uid, words[1]); handled || err != nil {
+				return err
+			}
 			handled, err := b.verification.OpenPrivate(uid, chat, words[1])
 			if handled || err != nil {
 				return err
@@ -359,6 +385,8 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 	}
 	switch name {
+	case "/points":
+		return b.lotteryPoints(msg)
 	case "/create", "/winlist", "/cancel":
 		return b.lotteryCommand(msg, name, strings.Fields(str(msg["text"]))[1:])
 	case "/rate", "/bin":
@@ -394,6 +422,12 @@ func (b *Bot) message(msg M, private bool) error {
 		if !private {
 			if keywordDraw.ID != 0 {
 				return b.lotteryKeywordEntry(keywordDraw, msg)
+			}
+			if handled, err := b.lotteryBoostMessage(msg); handled || err != nil {
+				return err
+			}
+			if err := b.recordLotteryMessage(msg); err != nil {
+				return err
 			}
 			if question, ok := b.chatAI.MentionQuestion(msg); ok {
 				return b.chatAI.Reply(msg, question)
