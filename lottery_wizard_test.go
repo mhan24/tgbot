@@ -70,6 +70,12 @@ func (f *lotteryChatTest) wizardClick(chat, uid, message int64, data string) {
 	}
 }
 
+func (f *lotteryChatTest) wizardChoose(chat int64, label string) {
+	f.t.Helper()
+	message, id := f.wizardPrompt(chat)
+	f.wizardClick(chat, 1, id, wizardButton(message, label))
+}
+
 func (f *lotteryChatTest) wizardPublished(want int) {
 	f.t.Helper()
 	var count int
@@ -145,6 +151,12 @@ func TestLotteryWizard(t *testing.T) {
 			reply(slotsPrompt, "0")
 			_, slotsPrompt = f.wizardPrompt(chat)
 			reply(slotsPrompt, "2")
+			if tc.private && !tc.cancel {
+				f.wizardChoose(chat, "口令报名")
+				f.command(1, chat, "第一版口令")
+			} else {
+				f.wizardChoose(chat, "按钮报名")
+			}
 			mode, modePrompt := f.wizardPrompt(chat)
 			modeData := wizardButton(mode, tc.mode)
 			f.wizardClick(chat, 1, modePrompt, modeData)
@@ -195,6 +207,7 @@ func TestLotteryWizard(t *testing.T) {
 				expectedPrize = "更换后的奖品"
 				f.command(1, chat, expectedPrize)
 				f.command(1, chat, "2")
+				f.wizardChoose(chat, "按钮报名")
 				mode, modePrompt = f.wizardPrompt(chat)
 				f.wizardClick(chat, 1, modePrompt, wizardButton(mode, "定时"))
 				f.command(1, chat, "30")
@@ -207,7 +220,7 @@ func TestLotteryWizard(t *testing.T) {
 			f.tick()
 			f.wizardPublished(1)
 			r, err := f.b.lotteries.Latest(f.b.group)
-			if err != nil || r.Prize != expectedPrize || r.Slots != 2 {
+			if err != nil || r.Prize != expectedPrize || r.Slots != 2 || r.Keyword != "" {
 				t.Fatalf("published wrong draft: %+v, %v", r, err)
 			}
 			if tc.private && (r.Target != 0 || r.Deadline < started.Add(30*time.Minute).Unix() || r.Deadline > time.Now().Add(30*time.Minute).Unix()) {
@@ -217,6 +230,54 @@ func TestLotteryWizard(t *testing.T) {
 				t.Errorf("wrong participant threshold: %+v", r)
 			}
 		})
+	}
+}
+
+func TestLotteryWizardKeywordConflict(t *testing.T) {
+	f := newLotteryChatTest(t)
+	begin := func(prize string) {
+		t.Helper()
+		f.command(1, 1, "/create")
+		f.command(1, 1, prize)
+		f.command(1, 1, "2")
+		f.wizardChoose(1, "口令报名")
+		f.command(1, 1, "   ")
+		d, err := f.b.lotteries.Draft(1, 1)
+		if err != nil || d.Step != "keyword" {
+			t.Fatalf("blank keyword advanced draft: %+v, %v", d, err)
+		}
+		f.command(1, 1, "  好运 <VIP>  ")
+		f.wizardChoose(1, "满员开奖")
+		f.command(1, 1, "10")
+		preview, _ := f.wizardPrompt(1)
+		if !strings.Contains(str(preview["text"]), "<code>好运 &lt;VIP&gt;</code>") {
+			t.Fatalf("preview missing exact escaped keyword: %v", preview["text"])
+		}
+		f.wizardChoose(1, "确认发布")
+	}
+	begin("月卡")
+	first, err := f.b.lotteries.Latest(f.b.group)
+	if err != nil || first.Keyword != "好运 <VIP>" {
+		t.Fatalf("keyword draw did not publish: %+v, %v", first, err)
+	}
+	begin("周边")
+	prompt, _ := f.wizardPrompt(1)
+	if !strings.Contains(str(prompt["text"]), "请换一个") {
+		t.Fatalf("missing conflict prompt: %v", prompt["text"])
+	}
+	f.command(1, 1, "中奖啦")
+	preview, _ := f.wizardPrompt(1)
+	if !strings.Contains(str(preview["text"]), "<code>中奖啦</code>") {
+		t.Fatalf("no preview after replacing keyword: %v", preview["text"])
+	}
+	f.wizardChoose(1, "确认发布")
+	second, err := f.b.lotteries.Latest(f.b.group)
+	if err != nil || second.ID == first.ID || second.Keyword != "中奖啦" || second.Prize != "周边" || second.Slots != 2 || second.Target != 10 {
+		t.Fatalf("repairing the keyword changed another draft field: %+v, %v", second, err)
+	}
+	var count int
+	if err := f.b.db.QueryRow("SELECT count(*) FROM lotteries").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("conflicting confirmation created a draw: %d, %v", count, err)
 	}
 }
 
@@ -243,6 +304,7 @@ func TestLotteryWizardRetryPublishing(t *testing.T) {
 	for _, text := range []string{"/create", "礼盒", "1"} {
 		f.command(1, 1, text)
 	}
+	f.wizardChoose(1, "按钮报名")
 	mode, prompt := f.wizardPrompt(1)
 	f.wizardClick(1, 1, prompt, wizardButton(mode, "定时"))
 	f.command(1, 1, "30")

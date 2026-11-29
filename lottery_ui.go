@@ -7,10 +7,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 const lotteryUsage = "发送 /create 可以分步创建抽奖。也可用完整命令直接发布，例如 /create 30m 2 月卡 或 /create 20人 2 月卡。"
+
+func lotteryKeyword(value string) (string, error) {
+	keyword := strings.TrimSpace(value)
+	if keyword == "" || utf8.RuneCountInString(keyword) > 64 || strings.HasPrefix(keyword, "/") ||
+		strings.IndexFunc(keyword, unicode.IsControl) >= 0 || strings.ContainsAny(keyword, "\u2028\u2029") {
+		return "", errors.New("请填写 1 到 64 个字的单行口令，开头请避开 /。")
+	}
+	return keyword, nil
+}
 
 func lotteryPrize(value string) (string, error) {
 	prize := strings.TrimSpace(value)
@@ -80,7 +90,11 @@ func lotteryText(r lotteryRecord) string {
 	}
 	switch r.State {
 	case "open":
-		text.WriteString("\n\n报名中，每人可报名一次。")
+		if r.Keyword != "" {
+			fmt.Fprintf(&text, "\n\n在本群单独发送以下口令即可报名，每人限一次。\n<code>%s</code>", html.EscapeString(r.Keyword))
+		} else {
+			text.WriteString("\n\n报名中，每人可报名一次。")
+		}
 	case "cancelled":
 		text.WriteString("\n\n本次抽奖已取消。")
 	case "drawn":
@@ -99,7 +113,7 @@ func lotteryText(r lotteryRecord) string {
 
 func lotteryKeyboard(r lotteryRecord) M {
 	rows := [][]M{}
-	if r.State == "open" {
+	if r.State == "open" && r.Keyword == "" {
 		rows = append(rows, []M{{"text": "🎟 报名抽奖", "callback_data": fmt.Sprintf("lottery:join:%d", r.ID)}})
 	}
 	return M{"inline_keyboard": rows}
