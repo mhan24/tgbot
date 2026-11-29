@@ -2,7 +2,7 @@
 
 管理单个 Telegram 群的机器人，支持入群验证、广告审核和 AI 问答。申请入群时，机器人会私聊发送验证卡。直接进群的成员会先被禁言，再通过群里的卡片进入私聊。成员关注关联频道后，从私聊卡片打开验证页，答对一道加减法题并通过 Cloudflare Turnstile，机器人就会批准申请或恢复发言。答错可以重试，验证超时后可以重新申请。
 
-机器人使用 Python 标准库，通过长轮询接收 Telegram 更新。机器人配置保存在 SQLite 的 `settings` 表中，与验证进度、广告警告和操作记录共用一个数据库。
+机器人使用 Go 编写，通过长轮询接收 Telegram 更新。Docker 镜像中包含编译好的程序和 HTTPS 根证书。机器人配置保存在 SQLite 的 `settings` 表中，与验证进度、广告警告和操作记录共用一个数据库。
 
 ## 用 Docker Compose 部署
 
@@ -38,7 +38,7 @@
    docker compose ps
    ```
 
-   用普通成员账号提交入群申请，关注频道，从 Telegram 私聊验证卡打开页面并完成验证，确认申请获批。运行 `docker compose logs -f bot` 可以查看日志。
+   用普通成员账号提交入群申请，关注频道，从 Telegram 私聊验证卡打开页面并完成验证，确认申请获批。运行 `docker compose logs -f bot` 可以查看日志。运行 `docker compose exec bot /tgbot --update-commands` 可以同步 Telegram 命令菜单。
 
 ## 修改配置
 
@@ -75,10 +75,10 @@ docker compose restart bot
 
 ## 本地开发与测试
 
-Python 3.9 或更高版本可以直接运行测试。测试使用模拟的 Telegram 和 Cloudflare 响应，可以在准备生产密钥前运行。
+本地构建和测试需要 Go 1.26 或更高版本及 C 编译器（SQLite 驱动使用 CGO）。测试使用临时 SQLite 库和模拟的上游响应。
 
 ```sh
-python3 -m unittest discover -q
+go test -race ./...
 ```
 
 如需前台调试，为开发用机器人准备独立的数据目录，完成首次配置后运行 `docker compose up bot`。
