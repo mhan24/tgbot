@@ -1,0 +1,14 @@
+*
+!adguard.py
+!ai.py
+!binlookup.py
+!bot.py
+!botapi.py
+!exchange.py
+!httpjson.py
+!turnstile.py
+!verification.py
+!scripts/
+scripts/*
+!scripts/update_commands.py
+!scripts/command_descriptions.json
