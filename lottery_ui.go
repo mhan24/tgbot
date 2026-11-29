@@ -10,24 +10,36 @@ import (
 	"unicode/utf8"
 )
 
-const lotteryUsage = "管理员可以在群里或机器人私聊中发起抽奖，成员在群内卡片报名。\n\n" +
-	"/create 30m 2 月卡\n30 分钟后抽出 2 人。时间单位可用 m（分钟）、h（小时）或 d（天）。\n\n" +
-	"/create 20人 2 月卡\n报满 20 人后抽出 2 人。每人可报名一次。\n\n" +
-	"也可以回复这条提示，填写 30m 2 月卡。\n发送 /winlist 查看最近的抽奖，或用 /winlist 编号 查询进度或中奖名单。"
+const lotteryUsage = "发送 /create 可以分步创建抽奖。也可用完整命令直接发布，例如 /create 30m 2 月卡 或 /create 20人 2 月卡。"
+
+func lotteryPrize(value string) (string, error) {
+	prize := strings.TrimSpace(value)
+	if prize == "" || utf8.RuneCountInString(prize) > 100 {
+		return "", errors.New("奖品名称请填写 1 到 100 个字。")
+	}
+	return prize, nil
+}
+
+func lotterySlots(value string) (int, error) {
+	n, err := strconv.ParseUint(value, 10, 8)
+	if err != nil || n < 1 || n > 20 {
+		return 0, errors.New("中奖名额请填写 1 到 20 之间的整数。")
+	}
+	return int(n), nil
+}
 
 func parseLottery(args []string, now time.Time) (prize string, slots int, deadline, target int64, err error) {
 	if len(args) < 3 {
 		return "", 0, 0, 0, errors.New(lotteryUsage)
 	}
-	prize = strings.TrimSpace(strings.Join(args[2:], " "))
-	if prize == "" || utf8.RuneCountInString(prize) > 100 {
-		return "", 0, 0, 0, errors.New("奖品名称请填写 1 到 100 个字。")
+	prize, err = lotteryPrize(strings.Join(args[2:], " "))
+	if err != nil {
+		return "", 0, 0, 0, err
 	}
-	n, parseErr := strconv.ParseUint(args[1], 10, 8)
-	if parseErr != nil || n < 1 || n > 20 {
-		return "", 0, 0, 0, errors.New("中奖名额请填写 1 到 20 之间的整数。")
+	slots, err = lotterySlots(args[1])
+	if err != nil {
+		return "", 0, 0, 0, err
 	}
-	slots = int(n)
 	when := args[0]
 	if count, ok := strings.CutSuffix(when, "人"); ok {
 		n, err := strconv.ParseUint(count, 10, 16)

@@ -58,7 +58,20 @@ CREATE TABLE IF NOT EXISTS lottery_entries (
 CREATE TRIGGER IF NOT EXISTS lottery_count_entry AFTER INSERT ON lottery_entries
 BEGIN
 	UPDATE lotteries SET entrants = entrants + 1 WHERE id = NEW.lottery;
-END;`)
+END;
+CREATE TABLE IF NOT EXISTS lottery_drafts (
+	chat INTEGER NOT NULL,
+	owner INTEGER NOT NULL CHECK (owner > 0),
+	source INTEGER NOT NULL CHECK (source > 0),
+	prompt INTEGER NOT NULL DEFAULT 0,
+	step TEXT NOT NULL DEFAULT 'prize',
+	prize TEXT NOT NULL DEFAULT '',
+	slots INTEGER NOT NULL DEFAULT 0,
+	mode TEXT NOT NULL DEFAULT '',
+	draw_when TEXT NOT NULL DEFAULT '',
+	updated INTEGER NOT NULL DEFAULT (unixepoch()),
+	PRIMARY KEY (chat, owner)
+);`)
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +79,9 @@ END;`)
 }
 
 const lotterySelect = `SELECT id, chat, source_chat, source, card, prize, slots, deadline, target, entrants, state, winners FROM lotteries `
+const lotteryBySource = lotterySelect + "WHERE chat=? AND source_chat=? AND source=?"
+const lotteryInsert = `INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target)
+	VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING`
 
 func scanLottery(row *sql.Row) (lotteryRecord, error) {
 	var r lotteryRecord
@@ -78,13 +94,11 @@ func scanLottery(row *sql.Row) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) Create(chat, sourceChat, source int64, prize string, slots int, deadline, target int64) (lotteryRecord, error) {
-	_, err := s.db.Exec(`INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target)
-		VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING`,
-		chat, sourceChat, source, prize, slots, deadline, target)
+	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target)
 	if err != nil {
 		return lotteryRecord{}, err
 	}
-	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND source_chat=? AND source=?", chat, sourceChat, source))
+	return scanLottery(s.db.QueryRow(lotteryBySource, chat, sourceChat, source))
 }
 
 func (s *lotteryStore) Get(chat, id int64) (lotteryRecord, error) {
