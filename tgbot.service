@@ -17,7 +17,7 @@ Restart=always
 RestartSec=15
 StateDirectory=tgbot
 UMask=0077
-# 只需要 outbound HTTPS；其余能力与内核面一律收紧。
+# 通过 HTTPS 连接上游，并在私有地址接收验证页反代的请求。
 NoNewPrivileges=true
 CapabilityBoundingSet=
 AmbientCapabilities=

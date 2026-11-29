@@ -8,11 +8,13 @@ import html
 import logging
 import os
 from pathlib import Path
+import queue
 import re
 import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 
 # 服务在只读的 /opt 下运行（ProtectSystem=strict），本来就写不了 .pyc；手动跑 --check
 # 或 scripts/update_commands.py 时也不该往源码目录丢 __pycache__。
@@ -24,7 +26,8 @@ from ai import NO_KEY as AI_NO_KEY, USAGE as AI_USAGE
 from binlookup import BinError, BinLookup
 from botapi import API, APIError
 from exchange import Exchange, RateError
-from verification import MAX_ATTEMPTS, Verification
+import turnstile
+from verification import Verification
 
 LOG = logging.getLogger('groupbot')
 
@@ -72,6 +75,16 @@ class Bot:
         self.channel_url = self._configured_channel_url(cfg)
         self.verify_seconds = self._bounded(cfg.get('VERIFY_SECONDS'), DEFAULT_VERIFY_SECONDS,
                                             MIN_VERIFY_SECONDS, MAX_VERIFY_SECONDS)
+        self.turnstile_url = cfg.get('TURNSTILE_URL', '').strip()
+        self.turnstile_bind = cfg.get('TURNSTILE_BIND') or '127.0.0.1'
+        self.turnstile_settings = dict(public_url=self.turnstile_url,
+                                       site_key=cfg.get('TURNSTILE_SITE_KEY', '').strip(),
+                                       secret_key=cfg.get('TURNSTILE_SECRET_KEY', '').strip(),
+                                       bot_token=cfg.get('TELEGRAM_BOT_TOKEN', ''),
+                                       port=int(cfg.get('TURNSTILE_PORT') or 8787))
+        self._turnstile_jobs = queue.Queue(maxsize=64)
+        if api is None:
+            turnstile.validate_settings(**self.turnstile_settings)
         self.db = db or sqlite3.connect(cfg.get('DB_PATH') or 'bot.sqlite3')
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
@@ -356,7 +369,8 @@ class Bot:
             if (request.get('chat') or {}).get('id') == self.group:
                 user = request.get('from') or {}
                 self.verification.admit(user, 'request',
-                                        request.get('user_chat_id') or user.get('id'))
+                                        request.get('user_chat_id') or user.get('id'),
+                                        bio=request.get('bio') or '')
             return
         if 'chat_member' in update:
             self.member_update(update['chat_member'])
@@ -393,6 +407,10 @@ class Bot:
         uid = message['chat']['id']
         name = self.command_name(message)
         if name == '/start':
+            args = (message.get('text') or '').split(maxsplit=1)
+            sender = (message.get('from') or {}).get('id')
+            if len(args) == 2 and sender == uid and self.verification.open_private(sender, uid, args[1]):
+                return
             self.send(uid, self.start_text())
         elif name == '/help':
             self.send(uid, self.help_text())
@@ -639,12 +657,11 @@ class Bot:
     # --- 说明文案 ---------------------------------------------------------
 
     def help_text(self):
-        channel = (f'\n1. 关注关联频道：{html.escape(self.channel_url)}\n2. 点击正确答案完成算术题'
-                   if self.channel_url else '\n1. 关注本群关联频道\n2. 点击正确答案完成算术题')
+        channel = html.escape(self.channel_url) if self.channel_url else ''
         return ('🤖 <b>机器人说明</b>\n\n'
-                '<b>入群验证</b>\n新成员入群前需完成两步验证：' + channel + '\n'
-                f'验证限时 {self.verification.limit_text()}，最多答错 {MAX_ATTEMPTS} 次；'
-                '超时或连续答错会被拒绝或移出，可重新申请入群。\n'
+                f'<b>入群验证</b>\n1. 关注本群关联频道 {channel}\n'
+                '2. 在机器人私聊中打开验证页，完成 Cloudflare 人机验证。\n'
+                f'请在 {self.verification.limit_text()}内完成。超时后可重新申请入群。\n'
                 '管理员与群主直接放行。\n\n'
                 '<b>命令</b>\n'
                 '/start — 私聊开始使用\n'
@@ -661,7 +678,7 @@ class Bot:
 
     def start_text(self):
         return (f'👋 你好，这是为群 {html.escape(self.group_label)} 提供服务的机器人。\n'
-                '入群申请会先私聊发送验证题：请先关注关联频道，再点击正确答案。\n'
+                '提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。\n'
                 '发送 /help 查看完整说明。')
 
     def dispatch(self, update):
@@ -702,6 +719,30 @@ class Bot:
         return attempts < self.UPDATE_ATTEMPTS
 
     # --- 主循环 -----------------------------------------------------------
+
+    def submit_turnstile(self, uid, nonce):
+        """HTTP 线程只提交已通过 Siteverify 的结果。SQLite 和入群操作都归主线程。"""
+        result = Future()
+        try:
+            self._turnstile_jobs.put_nowait((uid, nonce, result))
+            return result.result(timeout=45)
+        except (queue.Full, FutureTimeout):
+            result.cancel()
+            return 503, '机器人暂时繁忙，请稍后重试。'
+
+    def drain_turnstile(self):
+        for _ in range(8):
+            try:
+                uid, nonce, result = self._turnstile_jobs.get_nowait()
+            except queue.Empty:
+                return
+            if result.set_running_or_notify_cancel():
+                try:
+                    reply = self.verification.complete_turnstile(uid, nonce)
+                except Exception:
+                    LOG.exception('Turnstile completion failed')
+                    reply = (503, '暂时无法完成入群验证，请稍后重试。')
+                result.set_result(reply)
 
     # 每个后台任务的最短间隔；失败后统一冷却 30 秒起。
     MAINTENANCE_TASKS = (('verification', 0), ('ads', 0), ('processed', 600), ('audit', 3600),
@@ -759,6 +800,16 @@ class Bot:
         if self.call('getWebhookInfo').get('url'):
             raise RuntimeError('Existing webhook configured; refusing to replace it')
         self.validate_permissions()
+        server = turnstile.start_server(**self.turnstile_settings, bind=self.turnstile_bind,
+                                        complete=self.submit_turnstile)
+        try:
+            self.verification.upgrade_pending_cards()
+            self.poll()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def poll(self):
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('start_time',?)", (str(int(time.time())),))
         start_time = int(self.db.execute("SELECT value FROM meta WHERE key='start_time'").fetchone()[0])
@@ -773,6 +824,7 @@ class Bot:
         allowed_updates = ['message', 'edited_message', 'chat_member', 'chat_join_request', 'callback_query']
         while True:
             try:
+                self.drain_turnstile()
                 self.maintenance()
                 # 有广告判定在进行时也缩短长轮询，结果返回后尽快删除和警告。
                 quick = self.pending_verification() or self.ads.busy()
@@ -787,6 +839,7 @@ class Bot:
                             not self.db.execute('SELECT 1 FROM processed WHERE id=?',
                                                 (update_id,)).fetchone()):
                         self.dispatch(update)
+                        self.drain_turnstile()
                     offset = update_id + 1
                     with self.db:
                         self.db.execute('INSERT OR IGNORE INTO processed VALUES(?)', (update_id,))

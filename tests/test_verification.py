@@ -1,5 +1,6 @@
 # coding: utf-8
-"""入群验证测试：频道校验、算术题、超时/答错拒绝、失败恢复与卡片保留。"""
+"""入群验证测试：频道校验、Turnstile、超时拒绝、失败恢复与卡片保留。"""
+import json
 import sqlite3
 import time
 import unittest
@@ -7,10 +8,10 @@ from unittest.mock import patch
 
 from bot import Bot
 from botapi import APIError
-from tests.support import BOT_ID, BOT_USERNAME, CHANNEL, GROUP, FakeAPI, make_bot
+from tests.support import BOT_ID, BOT_USERNAME, CHANNEL, GROUP, FakeAPI
 
 CFG = {'GROUP_ID': str(GROUP), 'CHANNEL_ID': str(CHANNEL), 'VERIFY_SECONDS': '240',
-       'TELEGRAM_CHANNEL': '@setup0de'}
+       'TELEGRAM_CHANNEL': '@setup0de', 'TURNSTILE_URL': 'https://verify.example/telegram'}
 
 
 class VerificationTests(unittest.TestCase):
@@ -23,11 +24,11 @@ class VerificationTests(unittest.TestCase):
 
     # --- 辅助 -------------------------------------------------------------
 
-    def request(self, uid=2):
-        """申请人提交入群申请：题目通过私聊发送。"""
+    def request(self, uid=2, **details):
+        """申请人提交入群申请：验证卡片通过私聊发送。"""
         self.bot.handle({'update_id': 1, 'chat_join_request': {
             'chat': {'id': -1, 'type': 'supergroup'},
-            'from': {'id': uid, 'first_name': 'A'}, 'user_chat_id': uid}})
+            'from': {'id': uid, 'first_name': 'A'}, 'user_chat_id': uid, **details}})
         return self.row(uid)
 
     def join(self, uid=2, inviter=500, is_bot=False):
@@ -47,20 +48,11 @@ class VerificationTests(unittest.TestCase):
     def row(self, uid=2):
         return self.bot.db.execute('SELECT * FROM verification WHERE uid=?', (uid,)).fetchone()
 
-    def click(self, row, answer=None, uid=None, nonce=None):
-        answer = row['answer'] if answer is None else answer
-        chat = {'id': row['chat'], 'type': 'private' if row['chat'] > 0 else 'supergroup'}
-        self.bot.handle({'update_id': 90, 'callback_query': {
-            'id': 'q', 'from': {'id': row['uid'] if uid is None else uid},
-            'data': f'v:{row["uid"]}:{row["nonce"] if nonce is None else nonce}:{answer}',
-            'message': {'chat': chat, 'message_id': 1}}})
+    def complete(self, row):
+        return self.bot.verification.complete_turnstile(row['uid'], row['nonce'])
 
     def methods(self):
         return self.api.methods()
-
-    def alerts(self):
-        return [data.get('text', '') for method, data in self.api.calls
-                if method == 'answerCallbackQuery']
 
     def last_card(self):
         return [data for method, data in self.api.calls if method == 'sendMessage'][-1]
@@ -71,7 +63,86 @@ class VerificationTests(unittest.TestCase):
 
     # --- 申请路径 ---------------------------------------------------------
 
-    def test_join_request_sends_channel_link_and_math_question(self):
+    def test_sooo_referral_declines_request_and_invalidates_old_card(self):
+        card = self.request()
+        self.bot.ai.typesafe_key = 'test'
+        with patch.object(self.bot.ai, 'profile_ad_score') as score:
+            self.assertIsNone(self.request(bio='https://t.me/sooo?start=a_8500934744'))
+        score.assert_not_called()
+        self.complete(card)
+        self.assertIn('declineChatJoinRequest', self.methods())
+        self.assertNotIn('approveChatJoinRequest', self.methods())
+        audit = self.bot.db.execute('SELECT action, detail FROM audit WHERE target=2').fetchone()
+        self.assertEqual(tuple(audit), ('reject_ad_profile', 'sooo_referral'))
+
+    def test_sooo_referral_removes_direct_join_without_model(self):
+        self.api.chat = {'type': 'private', 'bio': '看这里：t.me/Sooo?start=a_123'}
+        self.join()
+        self.assertIsNone(self.row())
+        self.assertIn('banChatMember', self.methods())
+        self.assertNotIn('sendMessage', self.methods())
+
+    def test_links_outside_sooo_referral_rule_continue_to_verification(self):
+        links = ('https://t.me/sooo', 'https://t.me/example?start=a_123',
+                 'https://example.com/t.me/sooo?start=a_123', 'https://t.me/sooo?start=a_123abc')
+        for uid, link in enumerate(links, 2):
+            with self.subTest(link=link):
+                self.assertEqual(self.request(uid, bio=link)['state'], 'challenge')
+
+    def test_whitelist_exempts_sooo_referral(self):
+        with self.bot.db:
+            self.bot.db.execute("INSERT INTO ad_whitelist VALUES (2, 'A', 1, 0)")
+        self.assertEqual(self.request(bio='t.me/sooo?start=a_123')['state'], 'challenge')
+
+    def test_ad_profile_declines_before_sending_a_card(self):
+        self.bot.ai.typesafe_key = 'test'
+        with patch('httpjson.post', return_value={'answers': {'is_ad_profile': {'noul': 0.98}}}) as post:
+            row = self.request(bio='线上赌场招代理，私聊开户',
+                               **{'from': {'id': 2, 'first_name': '返利', 'last_name': '招商'}})
+        payload = post.call_args.args[1]
+        self.assertEqual(json.loads(payload['state']), {'昵称': '返利 招商', '个人简介': '线上赌场招代理，私聊开户'})
+        self.assertIsNone(row)
+        self.assertEqual(self.api.find('declineChatJoinRequest'), [{'chat_id': GROUP, 'user_id': 2}])
+        self.assertNotIn('sendMessage', self.methods())
+        audit = self.bot.db.execute('SELECT target, action, detail FROM audit').fetchone()
+        self.assertEqual(tuple(audit), (2, 'reject_ad_profile', '0.980'))
+
+    def test_direct_join_checks_accessible_bio_and_removes_an_ad_account(self):
+        self.bot.ai.typesafe_key = 'test'
+        self.api.chat = {'type': 'private', 'bio': '付费进群领投资信号'}
+        with patch.object(self.bot.ai, 'profile_ad_score', return_value=0.97) as score:
+            self.join(2)
+        score.assert_called_once_with('A', self.api.chat['bio'])
+        self.assertEqual(self.api.find('getChat'), [{'chat_id': 2}])
+        self.assertEqual(len(self.api.find('banChatMember')), 1)
+        self.assertEqual(len(self.api.find('unbanChatMember')), 1)
+        self.assertIsNone(self.row())
+        self.assertNotIn('sendMessage', self.methods())
+
+    def test_unconfirmed_profiles_continue_to_verification(self):
+        self.bot.ai.typesafe_key = 'test'
+        self.api.failure = 'getChat'
+        for uid, probability in ((2, 0.94), (3, None)):
+            with self.subTest(probability=probability), \
+                    patch.object(self.bot.ai, 'profile_ad_score', return_value=probability) as score:
+                self.join(uid)
+                score.assert_called_once_with('A', '')
+                self.assertEqual(self.row(uid)['state'], 'challenge')
+        self.assertNotIn('banChatMember', self.methods())
+
+    def test_rejected_profile_cancels_a_previous_pending_approval(self):
+        self.request()
+        with self.bot.db:
+            self.bot.db.execute("UPDATE verification SET state='passed' WHERE uid=2")
+        self.bot.ai.typesafe_key = 'test'
+        with patch.object(self.bot.ai, 'profile_ad_score', return_value=0.97):
+            self.request(bio='招揽代理')
+        self.bot.verification.tick()
+        self.assertIsNone(self.row())
+        self.assertIn('declineChatJoinRequest', self.methods())
+        self.assertNotIn('approveChatJoinRequest', self.methods())
+
+    def test_join_request_sends_channel_link_and_private_mini_app(self):
         row = self.request()
         self.assertEqual((row['kind'], row['state']), ('request', 'challenge'))
         self.assertEqual(row['chat'], 2)
@@ -81,23 +152,24 @@ class VerificationTests(unittest.TestCase):
         self.assertIn('4 分钟', card['text'])
         buttons = self.buttons()
         self.assertEqual(buttons[0], {'text': '① 关注频道', 'url': 'https://t.me/setup0de'})
-        numbers = [int(button['text']) for button in buttons[1:]]
-        self.assertEqual(len(numbers), 4)
-        self.assertIn(row['answer'], numbers)
-        self.assertTrue(all(button['callback_data'].startswith('v:2:') for button in buttons[1:]))
+        self.assertRegex(row['nonce'], '^[a-f0-9]{32}$')
+        self.assertEqual(buttons[1:], [{'text': '打开人机验证', 'web_app': {
+            'url': CFG['TURNSTILE_URL'] + '?challenge=' + row['nonce']}}])
 
     def test_channel_subscription_is_checked_before_approval(self):
         row = self.request()
         self.api.channel_status = 'left'
-        self.click(row)
+        status, message = self.complete(row)
+        self.assertEqual(status, 403)
         self.assertNotIn('approveChatJoinRequest', self.methods())
         self.assertEqual(self.row()['attempts'], 0)
-        self.assertIn('尚未检测到关注频道', self.alerts()[-1])
+        self.assertIn('尚未检测到关注频道', message)
         self.api.channel_status = 'member'
-        self.click(row)
+        status, message = self.complete(row)
+        self.assertEqual(status, 200)
         self.assertEqual(self.methods().count('approveChatJoinRequest'), 1)
         self.assertEqual(self.row()['state'], 'passed')
-        self.assertIn('验证成功', self.alerts()[-1])
+        self.assertIn('验证成功', message)
 
     def test_restricted_channel_member_counts_as_subscribed(self):
         row = self.request()
@@ -109,38 +181,53 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=restricted_member):
-            self.click(row)
+            self.complete(row)
         self.assertEqual(self.methods().count('approveChatJoinRequest'), 1)
 
-    def test_three_wrong_answers_decline_the_request(self):
+    def test_legacy_callback_never_approves_even_with_old_correct_answer(self):
         row = self.request()
-        for expected in (1, 2):
-            self.click(row, answer=row['answer'] + 9)
-            self.assertEqual(self.row()['attempts'], expected)
-            self.assertNotIn('declineChatJoinRequest', self.methods())
-        self.click(row, answer=row['answer'] + 9)
-        self.assertEqual(self.methods().count('declineChatJoinRequest'), 1)
-        self.assertIsNone(self.row())
-        self.assertIn('3 次', self.alerts()[-1])
+        self.bot.handle({'update_id': 90, 'callback_query': {
+            'id': 'q', 'from': {'id': 2}, 'data': f'v:2:{row["nonce"]}:{row["answer"]}',
+            'message': {'chat': {'id': 2, 'type': 'private'}, 'message_id': row['card']}}})
+        self.assertEqual(self.row()['state'], 'challenge')
+        self.assertNotIn('approveChatJoinRequest', self.methods())
+        self.assertIn('验证方式已更新', self.api.find('answerCallbackQuery')[-1]['text'])
 
-    def test_other_members_cannot_answer_a_group_challenge(self):
+    def test_group_links_only_open_the_senders_private_challenge(self):
         self.join(2)
         row = self.row()
-        self.click(row, uid=3)
+        payload = 'verify_' + row['nonce']
+        self.assertEqual(self.buttons()[-1]['url'], f'https://t.me/{BOT_USERNAME}?start={payload}')
+        self.join(3)
+        def start(uid):
+            self.bot.handle({'update_id': 91, 'message': {
+                'chat': {'id': uid, 'type': 'private'}, 'from': {'id': uid},
+                'text': '/start ' + payload}})
+
+        start(3)
+        self.assertNotIn('reply_markup', self.last_card())
+        self.assertIn('其他成员', self.last_card()['text'])
+        status, _ = self.bot.verification.complete_turnstile(3, row['nonce'])
+        self.assertEqual(status, 410)
+        start(2)
+        self.assertEqual(self.last_card()['chat_id'], 2)
+        self.assertEqual(self.buttons()[-1]['web_app']['url'], CFG['TURNSTILE_URL'] + '?challenge=' + row['nonce'])
         self.assertEqual(self.row()['state'], 'challenge')
-        self.assertNotIn('unbanChatMember', self.methods())
-        self.assertIn('其他成员', self.alerts()[-1])
 
     def test_stale_or_expired_challenge_cannot_approve(self):
-        row = self.request()
-        self.click(row, nonce='deadbeef')
-        self.assertIn('已失效', self.alerts()[-1])
-        self.assertNotIn('approveChatJoinRequest', self.methods())
+        self.request()
+        self.assertEqual(self.bot.verification.complete_turnstile(2, 'deadbeef')[0], 410)
         with self.bot.db:
             self.bot.db.execute('UPDATE verification SET expires=0 WHERE uid=2')
-        self.click(self.row())
-        self.assertIn('已失效', self.alerts()[-1])
+        self.assertEqual(self.complete(self.row())[0], 410)
         self.assertNotIn('approveChatJoinRequest', self.methods())
+
+    def test_replayed_completion_only_approves_and_audits_once(self):
+        row = self.request()
+        self.assertEqual(self.complete(row)[0], 200)
+        self.assertEqual(self.complete(row)[0], 200)
+        self.assertEqual(len(self.api.find('approveChatJoinRequest')), 1)
+        self.assertEqual(self.bot.db.execute("SELECT COUNT(*) FROM audit WHERE action='verified'").fetchone()[0], 1)
 
     def test_timeout_declines_and_clears_state(self):
         row = self.request()
@@ -162,9 +249,10 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=expired_approval):
-            self.click(row)
+            status, message = self.complete(row)
+        self.assertEqual(status, 410)
         self.assertIsNone(self.row())
-        self.assertIn('重新申请', self.alerts()[-1])
+        self.assertIn('重新申请', message)
         self.assertTrue(self.bot.db.execute(
             "SELECT 1 FROM audit WHERE action='verification_approve_expired'").fetchone())
 
@@ -178,11 +266,12 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=flaky):
-            self.click(row)
+            status, message = self.complete(row)
+        self.assertEqual(status, 200)
         stored = self.row()
         self.assertEqual((stored['state'], stored['approved'], stored['approve_attempts']),
                          ('passed', 0, 1))
-        self.assertIn('正在为你提交入群申请', self.alerts()[-1])
+        self.assertIn('正在为你提交入群申请', message)
         # 申请仍在 Telegram 侧挂起，后台继续重试而不是直接放弃。
         with patch('bot.time.time', return_value=stored['retry_at']):
             self.bot.verification.tick()
@@ -199,7 +288,7 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=flaky):
-            self.click(row)
+            self.complete(row)
             for _ in range(6):
                 with patch('bot.time.time', return_value=self.row()['retry_at']):
                     self.bot.verification.tick()
@@ -236,7 +325,7 @@ class VerificationTests(unittest.TestCase):
         restrictions = [data for method, data in self.api.calls if method == 'restrictChatMember']
         self.assertEqual(len(restrictions), 1)
         self.assertFalse(restrictions[0]['permissions']['can_send_messages'])
-        self.click(row)
+        self.complete(row)
         restore = [data for method, data in self.api.calls if method == 'restrictChatMember'][-1]
         self.assertTrue(restore['permissions']['can_send_messages'])
         self.assertEqual(self.row()['state'], 'passed')
@@ -254,7 +343,7 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(kicks[0]['only_if_banned'])
         self.assertIsNone(self.row())
 
-    def test_duplicate_join_events_do_not_send_a_second_question(self):
+    def test_duplicate_join_events_do_not_send_a_second_card(self):
         self.join(2)
         first = self.row()
         self.join(2)
@@ -272,7 +361,7 @@ class VerificationTests(unittest.TestCase):
 
     # --- 放行与重复入群 ---------------------------------------------------
 
-    def test_administrators_are_admitted_without_a_question(self):
+    def test_administrators_are_admitted_without_a_challenge(self):
         self.api.members[2] = {'user': {'id': 2}, 'status': 'administrator'}
         self.join(2)
         self.assertIsNone(self.row())
@@ -293,7 +382,7 @@ class VerificationTests(unittest.TestCase):
 
     def test_verified_members_are_not_challenged_again_within_a_day(self):
         self.join(2)
-        self.click(self.row())
+        self.complete(self.row())
         self.assertEqual(self.row()['state'], 'passed')
         sent_before = len(self.api.texts())
         self.leave(2)
@@ -331,7 +420,7 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with self.bot.db:
-            self.bot.db.execute('UPDATE verification SET sent=0 WHERE uid=2')
+            self.bot.db.execute('UPDATE verification SET sent=0,card=0 WHERE uid=2')
         with patch.object(self.api, 'call', side_effect=blocked):
             self.bot.verification.tick()
         self.assertIsNone(self.row())
@@ -381,7 +470,7 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=fail_restore):
-            self.click(row)
+            self.complete(row)
         self.assertEqual((self.row()['restored'], self.row()['restore_attempts']), (0, 1))
         with patch('bot.time.time', return_value=self.row()['retry_at']):
             self.bot.verification.tick()
@@ -398,9 +487,9 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=fail_restore):
-            self.click(row)
+            status, alert = self.complete(row)
+        self.assertEqual(status, 200)
         self.assertEqual(self.row()['state'], 'passed')
-        alert = self.alerts()[-1]
         self.assertIn('恢复发言失败', alert)
         self.assertNotIn('验证成功，欢迎入群', alert)
         edited = [data['text'] for method, data in self.api.calls if method == 'editMessageText'][-1]
@@ -418,10 +507,9 @@ class VerificationTests(unittest.TestCase):
         with patch.object(self.api, 'call', side_effect=forbidden):
             with patch('bot.time.time', return_value=row['expires'] + 1):
                 self.bot.verification.tick()
-        # 收尾失败也要标记失效，避免答错次数被无限累加。
+        # 收尾失败后旧挑战也不能再通过。
         self.assertEqual(self.row()['expires'], 0)
-        self.click(self.row())
-        self.assertIn('已失效', self.alerts()[-1])
+        self.assertEqual(self.complete(self.row())[0], 410)
 
     def test_giving_up_on_permission_restore_is_audited(self):
         self.join(2)
@@ -434,7 +522,7 @@ class VerificationTests(unittest.TestCase):
             return original(method, **data)
 
         with patch.object(self.api, 'call', side_effect=always_fails):
-            self.click(row)
+            self.complete(row)
             for _ in range(6):
                 with patch('bot.time.time', return_value=self.row()['retry_at']):
                     self.bot.verification.tick()
@@ -448,7 +536,7 @@ class VerificationTests(unittest.TestCase):
     def test_answered_group_card_is_edited_and_kept(self):
         self.join(2)
         with patch('bot.time.time', return_value=2000):
-            self.click(self.row())
+            self.complete(self.row())
         self.assertNotIn('deleteMessage', self.methods())
         edited = [data['text'] for method, data in self.api.calls if method == 'editMessageText'][-1]
         self.assertIn('已通过频道关注与人机验证', edited)
@@ -481,10 +569,31 @@ class VerificationTests(unittest.TestCase):
         self.bot.verify_seconds = 45
         self.assertEqual(self.bot.verification.limit_text(), '45 秒')
 
-    def test_private_application_card_has_one_channel_button_and_four_answers(self):
-        self.request()
-        self.assertEqual(len(self.api.texts()), 1)
-        self.assertEqual(len(self.buttons()), 5)
+    def test_restart_replaces_active_arithmetic_card_and_preserves_passed_rows(self):
+        passed = self.request(3)
+        self.complete(passed)
+        old_card = self.request()['card']
+        now = int(time.time())
+        with self.bot.db:
+            self.bot.db.execute("UPDATE verification SET nonce='abc123',question='2 + 3',expires=? WHERE uid=2",
+                                (now + 2,))
+        restarted = Bot(dict(CFG), self.api, self.bot.db)
+        restarted.bot_id, restarted.username = BOT_ID, BOT_USERNAME
+        self.assertEqual(self.row()['nonce'], 'abc123')
+        restarted.verification.upgrade_pending_cards()
+        renewed = self.row()
+        self.assertEqual(renewed['sent'], 0)
+        self.assertGreaterEqual(renewed['expires'], now + self.bot.verify_seconds)
+        restarted.verification.upgrade_pending_cards()
+        self.assertEqual(self.row()['nonce'], renewed['nonce'])
+        restarted.verification.tick()
+        self.assertEqual(self.row()['card'], old_card)
+        self.assertEqual(self.row()['sent'], 1)
+        edited = self.api.find('editMessageText')[-1]
+        self.assertEqual(edited['message_id'], old_card)
+        self.assertIn(renewed['nonce'], edited['reply_markup']['inline_keyboard'][-1][0]['web_app']['url'])
+        self.assertEqual(restarted.verification.complete_turnstile(2, 'abc123')[0], 410)
+        self.assertEqual(self.row(3)['state'], 'passed')
 
 class SchemaTests(unittest.TestCase):
     """不做迁移、不做兼容：旧结构直接拒绝启动，新库按当前结构创建。"""
@@ -502,7 +611,6 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             Bot(dict(CFG), FakeAPI(), db)
         self.assertIn('incompatible schema', str(caught.exception))
-        self.assertIn('Drop verification', str(caught.exception))
         columns = {row[1] for row in db.execute('PRAGMA table_info(verification)')}
         self.assertEqual(columns, {'uid', 'chat', 'kind', 'nonce', 'answer', 'expires',
                                    'attempts', 'passed'})
@@ -596,9 +704,7 @@ class AdmitIdempotenceTests(unittest.TestCase):
             'chat': {'id': GROUP, 'type': 'supergroup'},
             'from': {'id': 2, 'first_name': 'A'}, 'user_chat_id': 2}})
         row = self.row()
-        self.bot.verification.callback({
-            'id': 'q', 'from': {'id': 2}, 'data': f'v:2:{row["nonce"]}:{row["answer"]}',
-            'message': {'chat': {'id': 2}, 'message_id': row['card']}})
+        self.bot.verification.complete_turnstile(2, row['nonce'])
         self.assertEqual(len(self.api.find('approveChatJoinRequest')), 1)
         # 成员随后真的进群，会再触发一次 admit：不再重复批准。
         self.bot.verification.admit({'id': 2, 'first_name': 'A'}, 'request', 2)
@@ -623,9 +729,7 @@ class AdmitIdempotenceTests(unittest.TestCase):
             'chat': {'id': GROUP, 'type': 'supergroup'},
             'from': {'id': 2, 'first_name': 'A'}, 'user_chat_id': 2}})
         row = self.row()
-        self.bot.verification.callback({
-            'id': 'q', 'from': {'id': 2}, 'data': f'v:2:{row["nonce"]}:{row["answer"]}',
-            'message': {'chat': {'id': 2}, 'message_id': row['card']}})
+        self.bot.verification.complete_turnstile(2, row['nonce'])
         before = len(self.api.find('restrictChatMember'))
         self.bot.verification.tick()
         self.bot.verification.tick()
