@@ -2,7 +2,6 @@
 """入群验证测试：频道校验、Turnstile、超时拒绝、失败恢复与卡片保留。"""
 import json
 import sqlite3
-import time
 import unittest
 from unittest.mock import patch
 
@@ -162,7 +161,7 @@ class VerificationTests(unittest.TestCase):
         status, message = self.complete(row)
         self.assertEqual(status, 403)
         self.assertNotIn('approveChatJoinRequest', self.methods())
-        self.assertEqual(self.row()['attempts'], 0)
+        self.assertEqual(self.row()['state'], 'challenge')
         self.assertIn('尚未检测到关注频道', message)
         self.api.channel_status = 'member'
         status, message = self.complete(row)
@@ -183,15 +182,6 @@ class VerificationTests(unittest.TestCase):
         with patch.object(self.api, 'call', side_effect=restricted_member):
             self.complete(row)
         self.assertEqual(self.methods().count('approveChatJoinRequest'), 1)
-
-    def test_legacy_callback_never_approves_even_with_old_correct_answer(self):
-        row = self.request()
-        self.bot.handle({'update_id': 90, 'callback_query': {
-            'id': 'q', 'from': {'id': 2}, 'data': f'v:2:{row["nonce"]}:{row["answer"]}',
-            'message': {'chat': {'id': 2, 'type': 'private'}, 'message_id': row['card']}}})
-        self.assertEqual(self.row()['state'], 'challenge')
-        self.assertNotIn('approveChatJoinRequest', self.methods())
-        self.assertIn('验证方式已更新', self.api.find('answerCallbackQuery')[-1]['text'])
 
     def test_group_links_only_open_the_senders_private_challenge(self):
         self.join(2)
@@ -554,13 +544,6 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(edited['reply_markup'], {'inline_keyboard': []})
         self.assertIsNone(self.row())
 
-    def test_verification_no_longer_tracks_messages_for_deletion(self):
-        self.join(2)
-        tables = {row[0] for row in self.bot.db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertNotIn('verification_prompts', tables)
-        self.assertNotIn('deletions', tables)
-
     def test_duration_text_never_rounds_down(self):
         self.bot.verify_seconds = 90
         self.assertEqual(self.bot.verification.limit_text(), '1 分 30 秒')
@@ -569,63 +552,27 @@ class VerificationTests(unittest.TestCase):
         self.bot.verify_seconds = 45
         self.assertEqual(self.bot.verification.limit_text(), '45 秒')
 
-    def test_restart_replaces_active_arithmetic_card_and_preserves_passed_rows(self):
+    def test_restart_keeps_active_challenge_and_completed_approval(self):
+        pending = self.request()
         passed = self.request(3)
         self.complete(passed)
-        old_card = self.request()['card']
-        now = int(time.time())
-        with self.bot.db:
-            self.bot.db.execute("UPDATE verification SET nonce='abc123',question='2 + 3',expires=? WHERE uid=2",
-                                (now + 2,))
         restarted = Bot(dict(CFG), self.api, self.bot.db)
-        restarted.bot_id, restarted.username = BOT_ID, BOT_USERNAME
-        self.assertEqual(self.row()['nonce'], 'abc123')
-        restarted.verification.upgrade_pending_cards()
-        renewed = self.row()
-        self.assertEqual(renewed['sent'], 0)
-        self.assertGreaterEqual(renewed['expires'], now + self.bot.verify_seconds)
-        restarted.verification.upgrade_pending_cards()
-        self.assertEqual(self.row()['nonce'], renewed['nonce'])
         restarted.verification.tick()
-        self.assertEqual(self.row()['card'], old_card)
-        self.assertEqual(self.row()['sent'], 1)
-        edited = self.api.find('editMessageText')[-1]
-        self.assertEqual(edited['message_id'], old_card)
-        self.assertIn(renewed['nonce'], edited['reply_markup']['inline_keyboard'][-1][0]['web_app']['url'])
-        self.assertEqual(restarted.verification.complete_turnstile(2, 'abc123')[0], 410)
-        self.assertEqual(self.row(3)['state'], 'passed')
+        self.assertEqual(len(self.api.find('sendMessage')), 2)
+        self.assertEqual(self.row()['card'], pending['card'])
+        self.assertEqual(self.row(3)['approved'], 1)
+        self.assertEqual([call['user_id'] for call in self.api.find('approveChatJoinRequest')], [3])
+        self.assertEqual(restarted.verification.complete_turnstile(2, pending['nonce'])[0], 200)
+
 
 class SchemaTests(unittest.TestCase):
-    """不做迁移、不做兼容：旧结构直接拒绝启动，新库按当前结构创建。"""
-
-    OLD_SCHEMA = """
-    CREATE TABLE verification(uid INTEGER PRIMARY KEY, chat INTEGER, kind TEXT,
-      nonce TEXT, answer INTEGER, expires INTEGER, attempts INTEGER DEFAULT 0,
-      passed INTEGER DEFAULT 0);
-    """
-
-    def test_previous_schema_is_rejected_instead_of_migrated(self):
+    def test_startup_rejects_incompatible_table(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
-        db.executescript(self.OLD_SCHEMA)
-        with self.assertRaises(RuntimeError) as caught:
+        Bot(dict(CFG), FakeAPI(), db)
+        db.execute('ALTER TABLE verification ADD COLUMN obsolete TEXT NOT NULL')
+        with self.assertRaisesRegex(RuntimeError, 'incompatible schema'):
             Bot(dict(CFG), FakeAPI(), db)
-        self.assertIn('incompatible schema', str(caught.exception))
-        columns = {row[1] for row in db.execute('PRAGMA table_info(verification)')}
-        self.assertEqual(columns, {'uid', 'chat', 'kind', 'nonce', 'answer', 'expires',
-                                   'attempts', 'passed'})
-
-    def test_fresh_database_creates_the_current_schema(self):
-        db = sqlite3.connect(':memory:')
-        self.addCleanup(db.close)
-        api = FakeAPI()
-        bot = Bot(dict(CFG), api, db)
-        columns = {row['name'] for row in db.execute('PRAGMA table_info(verification)')}
-        self.assertEqual(columns, set(bot.verification.REQUIRED_COLUMNS))
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class CardLifecycleTests(unittest.TestCase):
@@ -734,3 +681,7 @@ class AdmitIdempotenceTests(unittest.TestCase):
         self.bot.verification.tick()
         self.bot.verification.tick()
         self.assertEqual(len(self.api.find('restrictChatMember')), before)
+
+
+if __name__ == '__main__':
+    unittest.main()

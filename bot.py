@@ -151,17 +151,12 @@ class Bot:
     # --- Telegram 调用与消息生命周期 --------------------------------------
 
     def call(self, method, **kwargs):
-        """所有 Telegram 调用的唯一入口：统一补参、429 重试一次、忽略过期回调。"""
+        """统一补充 Telegram 请求参数，遇到限流时重试一次。"""
         if method == 'banChatMember':
             kwargs['revoke_messages'] = True
         try:
             return self.api.call(method, **kwargs)
         except APIError as exc:
-            if (method == 'answerCallbackQuery' and exc.permanent and
-                    any(term in exc.description.lower()
-                        for term in ('query is too old', 'query id is invalid'))):
-                LOG.info('Callback acknowledgement expired; business state retained')
-                return False
             if exc.code == 429 and method != 'getUpdates':
                 # 群发几条消息被限流时，等一下重试一次，比直接把消息丢掉好。
                 # getUpdates 的退避由主循环负责，这里不重复等待。
@@ -351,18 +346,10 @@ class Bot:
             return chat.get('type') == 'private' or chat.get('id') == self.group
         if edited := update.get('edited_message'):
             return (edited.get('chat') or {}).get('id') == self.group
-        query = update.get('callback_query')
-        if query:
-            chat = (query.get('message') or {}).get('chat') or {}
-            return chat.get('id') == self.group or (
-                chat.get('type') == 'private' and chat.get('id') == (query.get('from') or {}).get('id'))
         return False
 
     def handle(self, update):
         if not self.accepts_update(update):
-            return
-        if 'callback_query' in update:
-            self.verification.callback(update['callback_query'])
             return
         if 'chat_join_request' in update:
             request = update['chat_join_request']
@@ -692,7 +679,7 @@ class Bot:
             self.handle(update)
         except APIError as exc:
             if exc.permanent:
-                # 过期申请、失效回调不能让后续更新全部卡住。
+                # 跳过已过期的申请，让后续更新继续处理。
                 LOG.error('Permanent failure update=%s code=%s', update_id, exc.code)
                 self.audit(0, 0, 'update_failed', f'{update_id}: {exc.code}')
             elif self._may_retry(update_id):
@@ -803,7 +790,6 @@ class Bot:
         server = turnstile.start_server(**self.turnstile_settings, bind=self.turnstile_bind,
                                         complete=self.submit_turnstile)
         try:
-            self.verification.upgrade_pending_cards()
             self.poll()
         finally:
             server.shutdown()
@@ -821,7 +807,7 @@ class Bot:
                  'on' if self.ai.enabled else 'off', self.ai.model,
                  'exa' if self.ai.search_enabled else 'off',
                  f'{self.ai.typesafe_model}@{self.ads.threshold:.2f}' if self.ads.enabled else 'off')
-        allowed_updates = ['message', 'edited_message', 'chat_member', 'chat_join_request', 'callback_query']
+        allowed_updates = ['message', 'edited_message', 'chat_member', 'chat_join_request']
         while True:
             try:
                 self.drain_turnstile()

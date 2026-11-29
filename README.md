@@ -1,6 +1,6 @@
 # tgbot
 
-为一个 Telegram 群管理入群验证。申请入群的人会收到机器人私聊发来的验证卡；直接进群的人会先被禁言，再从群里的卡片进入私聊。成员关注关联频道，在验证页答对一道加减法题并通过 Cloudflare Turnstile 后，机器人会批准申请或恢复发言。答错可在有效期内重试，超时后可以重新申请。
+管理单个 Telegram 群的机器人，支持入群验证、广告审核和 AI 问答。申请入群时，机器人会私聊发送验证卡。直接进群的成员会先被禁言，再通过群里的卡片进入私聊。成员关注关联频道后，从私聊卡片打开验证页，答对一道加减法题并通过 Cloudflare Turnstile，机器人就会批准申请或恢复发言。答错可以重试，验证超时后可以重新申请。
 
 机器人使用 Python 标准库，通过长轮询接收 Telegram 更新。SQLite 保存验证进度、广告警告和操作记录。
 
@@ -14,8 +14,8 @@ cp -n .env.example .env
 ```
 
 1. **配置 Telegram。** 从 BotFather 获取 `TELEGRAM_BOT_TOKEN`。将机器人设为关联频道和目标群的管理员，并在群内授予删除消息、限制成员、邀请用户的权限。在 `.env` 中把 `GROUP_ID`、`CHANNEL_ID` 换成自己的数字 ID，同时更新 `TELEGRAM_GROUP` 和 `TELEGRAM_CHANNEL`。私有频道可以用 `TELEGRAM_CHANNEL_URL` 指定验证卡上的关注链接。
-2. **配置 Turnstile。** 在 Cloudflare 创建或选用 Managed 小组件，将验证页的域名加入允许列表。把 Site Key 和 Secret Key 分别填入 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，再将 `TURNSTILE_URL` 设为完整的公网 HTTPS 地址，例如 `https://shop.example.com/tg-verify`。配置文件里只填页面地址，机器人发卡时会自动附上本次验证的标识。
-3. **接入 HTTPS。** 让反向代理把验证路径的 GET 和 POST 请求原样转发给机器人，保留路径和查询参数。如果使用 Caddy，且 Caddy 与机器人运行在同一台主机上，可在对应站点中加入以下规则：
+2. **配置 Turnstile。** 在 Cloudflare 的 Managed 小组件中，将验证页的域名加入允许列表。把 Site Key 和 Secret Key 分别填入 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，再将 `TURNSTILE_URL` 设为完整的公网 HTTPS 地址，例如 `https://shop.example.com/tg-verify`。机器人发卡时会自动附上本次验证的标识。
+3. **接入 HTTPS。** 让反向代理把验证路径的 GET 和 POST 请求转发给机器人，保留路径和查询参数。下例适用于直接运行在宿主机上的 Caddy，路径需与 `TURNSTILE_URL` 一致。
 
    ```caddyfile
    handle /tg-verify {
@@ -25,7 +25,7 @@ cp -n .env.example .env
 
    容器内监听 `0.0.0.0:8787`。Compose 默认把它发布到宿主机的 `127.0.0.1:8787`，宿主地址和端口由 `TURNSTILE_BIND` 和 `TURNSTILE_PORT` 指定。如果 Caddy 也在容器里，将 `TURNSTILE_BIND` 设为 Caddy 可达的宿主私有网桥地址，并在 `reverse_proxy` 中使用该地址与宿主端口。若站点默认禁止 iframe 嵌入，让验证路径允许 Telegram 网页版打开页面。
 
-4. **准备数据目录，构建并检查镜像。** Compose 默认把宿主机的 `./data` 挂载到容器内的 `/var/lib/tgbot`，SQLite 文件为 `bot.sqlite3`。在 Linux 上执行以下命令创建目录，并让容器用户有权写入。如果已有 systemd 部署，请跳到[迁移现有实例](#迁移现有实例)。
+4. **准备数据目录并检查配置。** Compose 默认把宿主机的 `./data` 挂载到容器内的 `/var/lib/tgbot`，SQLite 文件为 `bot.sqlite3`。在 Linux 上执行以下命令，让容器用户有权写入数据，然后构建镜像并检查 Telegram 配置。
 
    ```sh
    sudo install -d -m 0700 -o 10001 -g 10001 ./data
@@ -35,14 +35,19 @@ cp -n .env.example .env
 
    自定义数据目录时，在 `.env` 设置 `TGBOT_DATA_DIR`。要使用其他用户运行容器，同时设置 `TGBOT_UID`、`TGBOT_GID`，并在上面的目录命令中使用对应的路径和数字 ID。
 
-5. **启动并验收。** 检查输出中的机器人、群和频道，确认显示 `webhook=-`。同一 token 只运行一个长轮询实例。
+5. **启动机器人。** 在检查结果中核对机器人、群和频道，确认显示 `webhook=-`。同一 token 只运行一个长轮询实例。
 
    ```sh
    docker compose up -d
+   docker compose ps
    docker compose logs -f bot
    ```
 
-   用普通成员账号提交入群申请，从**机器人私聊里的验证卡**打开页面并完成验证。更新代码后运行 `docker compose up -d --build`；只改了 `.env` 时运行 `docker compose up -d` 即可重新应用配置。重建容器后仍会使用挂载目录中的 SQLite 数据。
+   用普通成员账号提交入群申请，关注频道，从机器人私聊里的验证卡打开页面并完成验证，确认申请获批。验证页会校验 Telegram 提供的身份签名，需要在 Telegram 中打开。
+
+更新代码后运行 `docker compose up -d --build`。只改了 `.env` 时，运行 `docker compose up -d` 应用配置。重建容器后，机器人继续使用挂载目录中的 SQLite 数据。
+
+**更新已有数据库时**，如果 `verification` 表仍有 `question`、`answer`、`options` 和 `attempts` 四列，先停止机器人，在 SQLite 中删除这四列，再启动新版。其余列保存当前验证进度和重试状态，须保留。验证表结构不匹配时，机器人会在启动时报告差异。
 
 验证限时由 `VERIFY_SECONDS` 控制，默认 240 秒。完整配置见 [.env.example](.env.example)。将密钥保存在已被 Git 忽略的 `.env` 中。
 
@@ -57,31 +62,7 @@ cp -n .env.example .env
 | 管理广告白名单 | 管理员回复成员的消息发送 `/whitelist add` 或 `/whitelist remove`，用 `/whitelist list` 查看名单 |
 | 清除广告警告 | 管理员回复成员的消息发送 `/clearwarn`，也可使用 `/clearwarn 用户ID` |
 
-入群时，机器人会检查可见简介中的已知推广链接。配置 `TYPESAFE_API_KEY` 后，还会检查昵称、简介和群消息中的广告。群消息被判为广告后会被删除，发送者累计三次警告后会被移出群。
-
-## 迁移现有实例
-
-使用过 [tgbot.service](tgbot.service) 的主机可继续使用原来的 `/opt/tgbot/.env` 和数据库。在包含 Compose 文件和现有 `.env` 的项目目录操作。
-
-1. **指向现有数据库。** 确认原服务使用的 `bot.sqlite3` 路径。在 `.env` 将 `TGBOT_DATA_DIR` 设为该文件所在目录（原服务默认 `/var/lib/tgbot`）。用 `id -u tgbot`、`id -g tgbot` 查到原服务账号的数字 ID，分别填入 `TGBOT_UID` 和 `TGBOT_GID`。整个目录会随数据库一起挂载，包括现有的 SQLite WAL 文件。
-2. **预检。** 旧服务运行期间可以先构建镜像并用内存库检查 Telegram 配置。
-
-   ```sh
-   docker compose build
-   docker compose run --rm --no-deps -e DB_PATH=:memory: bot --check
-   ```
-
-3. **切换。** 停止旧实例后，备份整个数据目录，再启动容器。以下备份命令使用旧服务的默认目录。
-
-   ```sh
-   sudo systemctl disable --now tgbot.service
-   sudo cp -a /var/lib/tgbot "/var/backups/tgbot-$(date +%Y%m%d-%H%M%S)"
-   docker compose up -d
-   docker compose ps
-   docker compose logs --tail=50 bot
-   ```
-
-   如需回退，先运行 `docker compose down`，再运行 `sudo systemctl enable --now tgbot.service`。两个部署方式共用同一份数据。
+入群时，机器人的固定规则会检查可见简介中的 `t.me/sooo?start=a_数字` 推广链接。命中后会拒绝入群申请，或移出已进群的新成员。配置 `TYPESAFE_API_KEY` 后，还会检查昵称、简介和群消息中的广告。群消息被判为广告后会被删除，发送者累计三次警告后会被移出群。
 
 ## 本地开发与测试
 
