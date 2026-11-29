@@ -24,6 +24,11 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		text, example = "想抽什么奖品？请发奖品名称。\n随时发送 /cancel 可放弃草稿。", "月卡"
 	case "slots":
 		text, example = "要抽几位中奖者？请输入 1 到 20 之间的整数。", "2"
+	case "entry":
+		text = "成员怎么报名？"
+		buttons = [][]M{{draftButton("按钮报名", "button"), draftButton("口令报名", "keyword")}, {draftButton("放弃草稿", "discard")}}
+	case "keyword":
+		text, example = "请发一个报名口令。成员在群里单独发送这句口令即可报名。", "好运来"
 	case "mode":
 		text = "什么时候开奖？"
 		buttons = [][]M{{draftButton("定时开奖", "timed"), draftButton("满员开奖", "count")}, {draftButton("放弃草稿", "discard")}}
@@ -39,8 +44,12 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 			units := strings.NewReplacer("m", " 分钟", "h", " 小时", "d", " 天")
 			when = "发布 " + units.Replace(next.Condition) + "后"
 		}
-		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n开奖：%s\n发布到：%s",
-			html.EscapeString(next.Prize), next.Slots, when, html.EscapeString(b.groupLabel))
+		entry := "点击报名按钮"
+		if next.Keyword != "" {
+			entry = "在群里发送口令 <code>" + html.EscapeString(next.Keyword) + "</code>"
+		}
+		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n发布到：%s",
+			html.EscapeString(next.Prize), next.Slots, entry, when, html.EscapeString(b.groupLabel))
 		buttons = [][]M{{draftButton("确认发布", "publish")}, {draftButton("重新填写", "edit"), draftButton("放弃草稿", "discard")}}
 	default:
 		return fmt.Errorf("unknown lottery draft step %q", next.Step)
@@ -90,7 +99,13 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 		next.Step = "slots"
 	case "slots":
 		next.Slots, err = lotterySlots(value)
+		next.Step = "entry"
+	case "keyword":
+		next.Keyword, err = lotteryKeyword(value)
 		next.Step = "mode"
+		if next.Condition != "" {
+			next.Step = "preview"
+		}
 	case "condition":
 		if d.Mode == "count" {
 			next.Condition = strings.TrimSuffix(value, "人") + "人"
@@ -146,11 +161,15 @@ func (b *Bot) draftCallback(q M, action string) error {
 	}
 	next := d
 	switch {
+	case d.Step == "entry" && action == "button":
+		next.Step, next.Keyword = "mode", ""
+	case d.Step == "entry" && action == "keyword":
+		next.Step = "keyword"
 	case d.Step == "mode" && (action == "timed" || action == "count"):
 		next.Step, next.Mode = "condition", action
 	case d.Step == "preview" && action == "edit":
-		next.Step, next.Prize, next.Slots, next.Mode, next.Condition = "prize", "", 0, "", ""
-	case (d.Step == "preview" || d.Step == "mode") && action == "discard":
+		next = lotteryDraft{Chat: d.Chat, Owner: d.Owner, Source: d.Source, Step: "prize"}
+	case (d.Step == "entry" || d.Step == "preview" || d.Step == "mode") && action == "discard":
 		if err := b.lotteries.CancelDraft(d); err != nil {
 			return err
 		}
@@ -165,6 +184,11 @@ func (b *Bot) draftCallback(q M, action string) error {
 			return b.lotteryReceipt(q, "只有本群管理员可以发布抽奖。")
 		}
 		r, err := b.lotteries.ConfirmDraft(b.group, d, time.Now())
+		if errors.Is(err, errLotteryKeywordInUse) {
+			b.lotteryReceipt(q, "口令已被占用")
+			next.Step = "keyword"
+			return b.promptDraft(d, next, err.Error())
+		}
 		if err != nil {
 			return err
 		}

@@ -146,3 +146,83 @@ func TestLotteryDraftConfirmOnce(t *testing.T) {
 		t.Fatal("discarded draft returned a previous draw", err)
 	}
 }
+
+func TestLotteryKeywordReservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lottery.db")
+	s := testLotteryStore(t, path)
+	const group = -99
+	const keyword = "领取 VIP"
+	now := time.Now()
+	makeDraft := func(admin int64) lotteryDraft {
+		d, err := s.StartDraft(admin, admin, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preview := d
+		preview.Step, preview.Prompt = "preview", 7
+		preview.Prize, preview.Slots, preview.Condition, preview.Keyword = "礼物", 1, "2人", keyword
+		if err := s.SaveDraft(d, preview); err != nil {
+			t.Fatal(err)
+		}
+		return preview
+	}
+	drafts := []lotteryDraft{makeDraft(51), makeDraft(52)}
+	s = testLotteryStore(t, path)
+	var workers sync.WaitGroup
+	var draws [2]lotteryRecord
+	var errs [2]error
+	for i, draft := range drafts {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			draws[i], errs[i] = s.ConfirmDraft(group, draft, now)
+		}()
+	}
+	workers.Wait()
+	first, conflict := 0, 1
+	if errs[first] != nil {
+		first, conflict = conflict, first
+	}
+	if errs[first] != nil || !errors.Is(errs[conflict], errLotteryKeywordInUse) || draws[first].Keyword != keyword {
+		t.Fatalf("expected exactly one keyword reservation, got %v, %v", draws, errs)
+	}
+	d := drafts[conflict]
+	if remaining, err := s.Draft(d.Chat, d.Owner); remaining != d || err != nil {
+		t.Fatal("conflict did not leave the preview editable", remaining, err)
+	}
+	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("unpublished draw accepted keyword", err)
+	}
+	r := draws[first]
+	if err := s.SetCard(group, r.ID, 18); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ByKeyword(group, keyword, now.Unix()); err != nil || got.ID != r.ID {
+		t.Fatal("published keyword not found", got, err)
+	}
+	for _, mismatch := range []string{"领取 vip", "领取", ""} {
+		if _, err := s.ByKeyword(group, mismatch, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("inexact or empty keyword matched", err)
+		}
+	}
+	if _, err := s.ByKeyword(group-1, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("keyword matched another group", err)
+	}
+	if _, err := s.ConfirmDraft(group-1, makeDraft(53), now); err != nil {
+		t.Fatal("same keyword in another group should be allowed", err)
+	}
+	for uid := int64(1); uid <= 2; uid++ {
+		if status, err := s.Join(group, r.ID, uid, "成员", now.Unix()); err != nil || status != "joined" {
+			t.Fatal(status, err)
+		}
+	}
+	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("full draw still matched its keyword", err)
+	}
+	if _, err := s.Finish(group, r.ID, false, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ConfirmDraft(group, d, now); err != nil || got.ID == r.ID || got.Keyword != keyword {
+		t.Fatal("settled draw did not release keyword", got, err)
+	}
+}

@@ -17,14 +17,19 @@ type lotteryRecord struct {
 	ID, Chat, SourceChat, Source, Card int64
 	Deadline, Target                   int64
 	Slots, Count                       int
-	Prize, State                       string
+	Prize, State, Keyword              string
 	Winners                            []lotteryWinner
 }
 
 type lotteryStore struct{ db *sql.DB }
 
 func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
-	_, err := db.Exec(`
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS lotteries (
 	id INTEGER PRIMARY KEY,
 	chat INTEGER NOT NULL,
@@ -32,6 +37,7 @@ CREATE TABLE IF NOT EXISTS lotteries (
 	source INTEGER NOT NULL CHECK (source > 0),
 	card INTEGER NOT NULL DEFAULT 0,
 	prize TEXT NOT NULL,
+	keyword TEXT NOT NULL DEFAULT '',
 	slots INTEGER NOT NULL CHECK (slots > 0),
 	deadline INTEGER NOT NULL,
 	target INTEGER NOT NULL,
@@ -66,6 +72,7 @@ CREATE TABLE IF NOT EXISTS lottery_drafts (
 	prompt INTEGER NOT NULL DEFAULT 0,
 	step TEXT NOT NULL DEFAULT 'prize',
 	prize TEXT NOT NULL DEFAULT '',
+	keyword TEXT NOT NULL DEFAULT '',
 	slots INTEGER NOT NULL DEFAULT 0,
 	mode TEXT NOT NULL DEFAULT '',
 	draw_when TEXT NOT NULL DEFAULT '',
@@ -75,18 +82,34 @@ CREATE TABLE IF NOT EXISTS lottery_drafts (
 	if err != nil {
 		return nil, err
 	}
-	return &lotteryStore{db}, nil
+	for _, table := range []string{"lotteries", "lottery_drafts"} {
+		var hasKeyword bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='keyword')", table).Scan(&hasKeyword); err != nil {
+			return nil, err
+		}
+		if !hasKeyword {
+			if _, err = tx.Exec("ALTER TABLE " + table + " ADD COLUMN keyword TEXT NOT NULL DEFAULT ''"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err = tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS lottery_open_keyword ON lotteries(chat,keyword)
+		WHERE state='open' AND keyword!=''`); err != nil {
+		return nil, err
+	}
+	return &lotteryStore{db}, tx.Commit()
 }
 
-const lotterySelect = `SELECT id, chat, source_chat, source, card, prize, slots, deadline, target, entrants, state, winners FROM lotteries `
+const lotterySelect = `SELECT id, chat, source_chat, source, card, prize, slots, deadline, target, entrants, state, winners, keyword FROM lotteries `
 const lotteryBySource = lotterySelect + "WHERE chat=? AND source_chat=? AND source=?"
-const lotteryInsert = `INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target)
-	VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING`
+const lotteryInsert = `INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target,keyword)
+	VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING
+	ON CONFLICT(chat,keyword) WHERE state='open' AND keyword!='' DO NOTHING`
 
 func scanLottery(row *sql.Row) (lotteryRecord, error) {
 	var r lotteryRecord
 	var winners string
-	err := row.Scan(&r.ID, &r.Chat, &r.SourceChat, &r.Source, &r.Card, &r.Prize, &r.Slots, &r.Deadline, &r.Target, &r.Count, &r.State, &winners)
+	err := row.Scan(&r.ID, &r.Chat, &r.SourceChat, &r.Source, &r.Card, &r.Prize, &r.Slots, &r.Deadline, &r.Target, &r.Count, &r.State, &winners, &r.Keyword)
 	if err == nil {
 		err = json.Unmarshal([]byte(winners), &r.Winners)
 	}
@@ -94,7 +117,7 @@ func scanLottery(row *sql.Row) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) Create(chat, sourceChat, source int64, prize string, slots int, deadline, target int64) (lotteryRecord, error) {
-	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target)
+	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target, "")
 	if err != nil {
 		return lotteryRecord{}, err
 	}
@@ -111,6 +134,11 @@ func (s *lotteryStore) Latest(chat int64) (lotteryRecord, error) {
 
 func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
 	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND card=? AND card>0", chat, card))
+}
+
+func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lotteryRecord, error) {
+	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND state='open' AND card>0
+		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)`, chat, keyword, now))
 }
 
 func (s *lotteryStore) SetCard(chat, id, card int64) error {

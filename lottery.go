@@ -178,6 +178,9 @@ func (b *Bot) lotteryCallback(q M) error {
 	if r.State != "open" || lotteryDue(r, time.Now().Unix()) {
 		return answer("报名已结束，可用 /winlist 查看。")
 	}
+	if r.Keyword != "" {
+		return answer("请在本群发送卡片上的口令报名。")
+	}
 	pending, err := b.verification.Pending(uid)
 	if err != nil {
 		return err
@@ -185,22 +188,16 @@ func (b *Bot) lotteryCallback(q M) error {
 	if pending {
 		return answer("请先完成入群验证，再回来报名。")
 	}
-	member, err := b.member(b.group, uid)
-	if err != nil {
+	result, err := b.joinLotteryMember(r, user)
+	if result == "unavailable" {
 		return answer("暂时无法确认群成员身份，请稍后再试。")
 	}
-	if !active(member) {
-		return answer("仅本群成员可以报名。")
-	}
-	name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
-	if name == "" {
-		name = str(user["username"])
-	}
-	result, err := b.lotteries.Join(b.group, id, uid, clipRunes(name, 64), time.Now().Unix())
 	if err != nil {
 		return err
 	}
 	switch result {
+	case "ineligible":
+		return answer("仅本群成员可以报名。")
 	case "joined":
 		return answer("报名成功！开奖后可在原卡片查看结果。")
 	case "duplicate":
@@ -208,6 +205,43 @@ func (b *Bot) lotteryCallback(q M) error {
 	default:
 		return answer("报名已结束，可用 /winlist 查看。")
 	}
+}
+
+func (b *Bot) joinLotteryMember(r lotteryRecord, user M) (string, error) {
+	uid := num(user["id"])
+	member, err := b.member(r.Chat, uid)
+	if err != nil {
+		return "unavailable", err
+	}
+	if !active(member) {
+		return "ineligible", nil
+	}
+	name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
+	if name == "" {
+		name = str(user["username"])
+	}
+	return b.lotteries.Join(r.Chat, r.ID, uid, clipRunes(name, 64), time.Now().Unix())
+}
+
+func (b *Bot) matchLotteryKeyword(msg M) (lotteryRecord, error) {
+	keyword, err := lotteryKeyword(str(msg["text"]))
+	if err != nil || msg["forward_origin"] != nil || flag(msg["is_automatic_forward"]) || msg["sender_chat"] != nil || flag(obj(msg["from"])["is_bot"]) {
+		return lotteryRecord{}, nil
+	}
+	r, err := b.lotteries.ByKeyword(b.group, keyword, time.Now().Unix())
+	if errors.Is(err, sql.ErrNoRows) || err == nil && num(msg["message_id"]) <= r.Card {
+		return lotteryRecord{}, nil
+	}
+	return r, err
+}
+
+func (b *Bot) lotteryKeywordEntry(r lotteryRecord, msg M) error {
+	status, err := b.joinLotteryMember(r, obj(msg["from"]))
+	if err == nil && status == "joined" {
+		// A chat may disable reactions. The ticket is already saved in SQLite.
+		_, _ = b.api.Call("setMessageReaction", M{"chat_id": r.Chat, "message_id": msg["message_id"], "reaction": []M{{"type": "emoji", "emoji": "👍"}}})
+	}
+	return err
 }
 
 func (b *Bot) publishLottery(r lotteryRecord) error {

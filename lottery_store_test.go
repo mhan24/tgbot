@@ -204,3 +204,34 @@ func TestLotteryStoreCancelAndEmptyDraw(t *testing.T) {
 		}
 	}
 }
+
+func TestLotteryStoreAddsKeywordToExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lottery.db")
+	s := testLotteryStore(t, path)
+	draw, err := s.Create(-1, 10, 100, "礼物", 1, 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.StartDraft(10, 10, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DROP INDEX lottery_open_keyword;
+		ALTER TABLE lotteries DROP COLUMN keyword;
+		ALTER TABLE lottery_drafts DROP COLUMN keyword;`); err != nil {
+		t.Fatal(err)
+	}
+	s = testLotteryStore(t, path)
+	if got, err := s.Get(-1, draw.ID); err != nil || !reflect.DeepEqual(got, draw) {
+		t.Fatal("existing button draw changed", got, err)
+	}
+	if got, err := s.Draft(10, 10); err != nil || got != d {
+		t.Fatal("existing draft changed", got, err)
+	}
+	if err := s.SetCard(-1, draw.ID, 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ByKeyword(-1, "", 999); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("blank message matched an existing button draw", err)
+	}
+}
