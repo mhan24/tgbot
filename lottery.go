@@ -215,7 +215,7 @@ func (b *Bot) lotteryCallback(q M) error {
 	case "ineligible":
 		return answer("请先加入主群，再回来报名。")
 	case "joined":
-		return answer("报名成功！开奖后可在原卡片查看结果。")
+		return answer("报名成功！开奖后，机器人会在这里发消息公布结果。")
 	case "duplicate":
 		return answer("你已经报名了，每人只有一个名额。")
 	case "closed":
@@ -349,5 +349,5 @@ func (b *Bot) lotteryTick() error {
 			firstErr = err
 		}
 	}
-	return errors.Join(firstErr, b.syncLotteryPartners(), b.syncLotteryPins(), b.closeLotteryInviteLinks())
+	return errors.Join(firstErr, b.syncLotteryPartners(), b.syncLotteryAnnouncements(), b.syncLotteryPins(), b.closeLotteryInviteLinks())
 }

@@ -129,6 +129,9 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 	if _, err = tx.Exec(lotteryPartnerSchema); err != nil {
 		return nil, err
 	}
+	if _, err = tx.Exec(lotteryAnnouncementSchema); err != nil {
+		return nil, err
+	}
 	if _, err = tx.Exec(lotteryPinSchema); err != nil {
 		return nil, err
 	}

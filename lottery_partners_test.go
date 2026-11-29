@@ -194,6 +194,10 @@ func TestLotteryPartnerApprovalAndCopies(t *testing.T) {
 		if len(updates) == 0 || !strings.Contains(str(updates[len(updates)-1]["text"]), "中奖名单") || !strings.Contains(str(updates[len(updates)-1]["text"]), "member77") {
 			t.Fatalf("missing results in %d: %v", chat, updates)
 		}
+		posts := a.posts[chat]
+		if len(posts) != 2 || !strings.Contains(str(posts[1]["text"]), "member77") || flag(posts[1]["disable_notification"]) {
+			t.Fatalf("expected a new result message in %d: %v", chat, posts)
+		}
 	}
 }
 

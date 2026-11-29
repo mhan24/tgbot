@@ -188,7 +188,7 @@ func (b *Bot) partnerStart(msg M, payload string) error {
 	if p.duration > 0 {
 		text += fmt.Sprintf("\n全部管理员同意后 %d 分钟开奖。", p.duration/60)
 	}
-	text += "\n\n同意后，机器人将在此目标发布报名卡并更新中奖名单。任何一方拒绝都会取消本场抽奖。"
+	text += "\n\n同意后，机器人会在这里发布报名卡，并在开奖时发消息公布结果。任何一方拒绝都会取消本场抽奖。"
 	_, err = b.send(uid, text, M{"reply_markup": M{"inline_keyboard": [][]M{{{"text": "同意联合发布", "callback_data": "sign:yes:" + token}, {"text": "拒绝发布", "callback_data": "sign:no:" + token}}}}})
 	return err
 }
