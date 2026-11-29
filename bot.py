@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Telegram 群管机器人运行核心：单群过滤、入群验证、消息生命周期与长轮询。
 
-只依赖 Python 标准库。所有运行参数来自 `.env` / 环境变量，修改后需重启服务。
+只依赖 Python 标准库。机器人配置保存在 SQLite，重启后生效。
 分发层只做路由，业务规则写在各功能模块里。
 """
+import argparse
 import html
 import logging
-import os
-from pathlib import Path
 import queue
 import re
 import sqlite3
@@ -15,10 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-
-# 服务在只读的 /opt 下运行（ProtectSystem=strict），本来就写不了 .pyc；手动跑 --check
-# 或 scripts/update_commands.py 时也不该往源码目录丢 __pycache__。
-sys.dont_write_bytecode = True
+from contextlib import closing
 
 from adguard import MAX_WARNINGS as AD_WARNINGS, AdGuard
 from ai import AD_THRESHOLD, AI, AIError
@@ -26,12 +22,12 @@ from ai import NO_KEY as AI_NO_KEY, USAGE as AI_USAGE
 from binlookup import BinError, BinLookup
 from botapi import API, APIError
 from exchange import Exchange, RateError
+from settings import configure, open_database, read_settings
 import turnstile
 from verification import Verification
 
 LOG = logging.getLogger('groupbot')
 
-DEFAULT_GROUP = -1003014905211
 DEFAULT_VERIFY_SECONDS = 240
 MIN_VERIFY_SECONDS = 30
 MAX_VERIFY_SECONDS = 300
@@ -45,47 +41,36 @@ ADMIN_PERMISSIONS = frozenset(('can_change_info', 'can_invite_users', 'can_pin_m
                                'can_manage_topics'))
 
 
-def config(path='.env'):
-    """环境变量优先；缺少关键配置时回退读取 .env 文件。"""
-    values = {}
-    required = ('TELEGRAM_BOT_TOKEN', 'GROUP_ID', 'CHANNEL_ID')
-    if not all(os.environ.get(key) for key in required) and Path(path).exists():
-        for line in Path(path).read_text().splitlines():
-            if line and not line.startswith('#') and '=' in line:
-                key, value = line.split('=', 1)
-                values[key.strip()] = value.strip()
-    return values | {key: value for key, value in os.environ.items() if value}
-
-
 class Bot:
     PERMISSIONS_TTL = 300   # 群默认权限缓存时长（秒）
     UPDATE_ATTEMPTS = 5     # 同一条更新最多重试次数，超过即跳过，避免卡住队列
     TOOL_COOLDOWN = 3       # 同一个人两次 /rate、/bin 的最小间隔（秒）
     RETRY_AFTER_CAP = 5     # 429 时最多等这么久再重试一次（只等一次，不排长队）
 
-    def __init__(self, cfg, api=None, db=None):
+    def __init__(self, cfg, api, db):
+        if not cfg.get('GROUP_ID'):
+            raise RuntimeError('GROUP_ID is required (managed group id)')
         if not cfg.get('CHANNEL_ID'):
             raise RuntimeError('CHANNEL_ID is required (verification channel id)')
         if api is None and not cfg.get('TELEGRAM_BOT_TOKEN'):
             raise RuntimeError('TELEGRAM_BOT_TOKEN is required')
         self.api = api or API(cfg['TELEGRAM_BOT_TOKEN'])
-        self.group = int(cfg.get('GROUP_ID') or DEFAULT_GROUP)
+        self.group = int(cfg['GROUP_ID'])
         self.group_label = str(cfg.get('TELEGRAM_GROUP') or self.group)
         self.channel = int(cfg['CHANNEL_ID'])
         self.channel_url = self._configured_channel_url(cfg)
         self.verify_seconds = self._bounded(cfg.get('VERIFY_SECONDS'), DEFAULT_VERIFY_SECONDS,
                                             MIN_VERIFY_SECONDS, MAX_VERIFY_SECONDS)
         self.turnstile_url = cfg.get('TURNSTILE_URL', '').strip()
-        self.turnstile_bind = cfg.get('TURNSTILE_BIND') or '127.0.0.1'
         self.turnstile_settings = dict(public_url=self.turnstile_url,
                                        site_key=cfg.get('TURNSTILE_SITE_KEY', '').strip(),
                                        secret_key=cfg.get('TURNSTILE_SECRET_KEY', '').strip(),
                                        bot_token=cfg.get('TELEGRAM_BOT_TOKEN', ''),
-                                       port=int(cfg.get('TURNSTILE_PORT') or 8787))
+                                       port=8787)
         self._turnstile_jobs = queue.Queue(maxsize=64)
         if api is None:
             turnstile.validate_settings(**self.turnstile_settings)
-        self.db = db or sqlite3.connect(cfg.get('DB_PATH') or 'bot.sqlite3')
+        self.db = db
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
@@ -139,7 +124,7 @@ class Bot:
 
     @staticmethod
     def _configured_channel_url(cfg):
-        value = (cfg.get('TELEGRAM_CHANNEL_URL') or cfg.get('TELEGRAM_CHANNEL') or '').strip()
+        value = (cfg.get('TELEGRAM_CHANNEL') or '').strip()
         if value.startswith('@'):
             return 'https://t.me/' + value[1:]
         if re.fullmatch(r'[A-Za-z0-9_]{5,}', value):
@@ -787,7 +772,7 @@ class Bot:
         if self.call('getWebhookInfo').get('url'):
             raise RuntimeError('Existing webhook configured; refusing to replace it')
         self.validate_permissions()
-        server = turnstile.start_server(**self.turnstile_settings, bind=self.turnstile_bind,
+        server = turnstile.start_server(**self.turnstile_settings, bind='0.0.0.0',
                                         complete=self.submit_turnstile)
         try:
             self.poll()
@@ -846,7 +831,7 @@ class Bot:
 def check(bot, out=print):
     """``--check``：只校验 token、webhook 与管理员权限，然后退出，不进入长轮询。
 
-    部署或改完 .env 后先跑一次，比起直接启服务再看日志更快也更安全。
+    部署或更新配置后可先运行此检查。
     """
     try:
         me = bot.call('getMe')
@@ -861,11 +846,26 @@ def check(bot, out=print):
         f'webhook={webhook}')
 
 
+def main(argv):
+    parser = argparse.ArgumentParser(description='Telegram 群管理机器人')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--configure', metavar='KEY', nargs='*', help='交互设置 SQLite 中的机器人配置')
+    action.add_argument('--check', action='store_true', help='检查机器人身份和管理员权限')
+    args = parser.parse_args(argv)
+    with closing(open_database()) as db:
+        if args.configure is not None:
+            configure(db, args.configure)
+            return
+        cfg = read_settings(db)
+        if not cfg:
+            raise SystemExit('首次启动请先运行 docker compose run --rm bot --configure。')
+        bot = Bot(cfg, api=None, db=db)
+        if args.check:
+            check(bot)
+        else:
+            bot.run()
+
+
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    # .env 跟着脚本走，这样 --check 在任意目录下都能跑。
-    bot = Bot(config(str(Path(__file__).resolve().with_name('.env'))))
-    if '--check' in sys.argv[1:]:
-        check(bot)
-    else:
-        bot.run()
+    main(sys.argv[1:])

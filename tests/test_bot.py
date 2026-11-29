@@ -3,15 +3,13 @@
 import io
 import json
 import sqlite3
-import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from unittest.mock import patch
 
 import bot as botmod
-from bot import Bot, DEFAULT_VERIFY_SECONDS, check, config
+from bot import Bot, DEFAULT_VERIFY_SECONDS, check
 from botapi import API, APIError
 from binlookup import BinError
 from exchange import RateError
@@ -364,12 +362,6 @@ class CoreTests(unittest.TestCase):
         actions = [row['action'] for row in self.bot.db.execute('SELECT action FROM audit')]
         self.assertEqual(actions, ['new'])
 
-    def test_schema_holds_only_current_tables(self):
-        tables = {row[0] for row in self.bot.db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertEqual(tables, {'meta', 'processed', 'audit', 'ad_warnings', 'ad_whitelist',
-                                  'verification', 'rates', 'bin_cache'})
-
     def test_audit_rows_are_recorded(self):
         self.bot.audit(1, 2, 'verified', 'detail')
         row = self.bot.db.execute('SELECT * FROM audit').fetchone()
@@ -402,10 +394,7 @@ class CoreTests(unittest.TestCase):
     # --- 配置 -------------------------------------------------------------
 
     def test_config_defaults_and_verify_window_bounds(self):
-        default = Bot({'CHANNEL_ID': str(CHANNEL)}, FakeAPI(), sqlite3.connect(':memory:'))
-        self.addCleanup(default.db.close)
-        self.assertEqual(default.group, -1003014905211)
-        self.assertEqual(default.verify_seconds, DEFAULT_VERIFY_SECONDS)
+        self.assertEqual(self.bot.verify_seconds, DEFAULT_VERIFY_SECONDS)
         for value, expected in (('5', 30), ('9999', 300), ('120', 120),
                                 ('abc', DEFAULT_VERIFY_SECONDS)):
             with self.subTest(value=value):
@@ -416,8 +405,7 @@ class CoreTests(unittest.TestCase):
 
     def test_channel_link_is_derived_from_configuration(self):
         for value, expected in (({'TELEGRAM_CHANNEL': '@setup0de'}, 'https://t.me/setup0de'),
-                                ({'TELEGRAM_CHANNEL_URL': 'https://t.me/setup0de'},
-                                 'https://t.me/setup0de'),
+                                ({'TELEGRAM_CHANNEL': 'https://t.me/+example'}, 'https://t.me/+example'),
                                 ({'TELEGRAM_CHANNEL': 'setup0de'}, 'https://t.me/setup0de'),
                                 ({'TELEGRAM_CHANNEL': 'n/a'}, '')):
             with self.subTest(value=value):
@@ -449,24 +437,46 @@ class TransportTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_environment_values_win_over_file(self):
-        with patch.dict('os.environ', {'TELEGRAM_BOT_TOKEN': 'env-token', 'GROUP_ID': '-1',
-                                       'CHANNEL_ID': '-2'}, clear=False):
-            self.assertEqual(config('/nonexistent.env')['TELEGRAM_BOT_TOKEN'], 'env-token')
+    def test_configure_can_initialize_an_empty_database(self):
+        db = sqlite3.connect(':memory:')
+        with patch.object(botmod, 'open_database', return_value=db), \
+                patch.object(botmod, 'configure') as configure:
+            botmod.main(['--configure'])
+        configure.assert_called_once_with(db, [])
 
-    def test_missing_configuration_reads_file(self):
-        with patch.dict('os.environ', {}, clear=True), tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / '.env'
-            path.write_text('TELEGRAM_BOT_TOKEN=file-token\nGROUP_ID=-1\nCHANNEL_ID=-2\n')
-            values = config(str(path))
-        self.assertEqual(values['TELEGRAM_BOT_TOKEN'], 'file-token')
-        self.assertEqual(values['GROUP_ID'], '-1')
+    def test_check_reads_bot_settings_from_its_database(self):
+        db = sqlite3.connect(':memory:')
+        botmod.read_settings(db)
+        with db:
+            db.executemany('INSERT INTO settings(key,value) VALUES(?,?)', {
+                'TELEGRAM_BOT_TOKEN': 'db-token', 'GROUP_ID': str(GROUP), 'CHANNEL_ID': str(CHANNEL),
+                'TURNSTILE_URL': 'https://verify.example.org/join', 'TURNSTILE_SITE_KEY': 'site',
+                'TURNSTILE_SECRET_KEY': 'secret',
+            }.items())
+
+        def inspect(bot):
+            self.assertIs(bot.db, db)
+            self.assertEqual((bot.group, bot.channel), (GROUP, CHANNEL))
+            self.assertEqual(bot.turnstile_settings['bot_token'], 'db-token')
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertEqual(tables, {'settings', 'meta', 'processed', 'audit', 'ad_warnings',
+                                      'ad_whitelist', 'verification', 'rates', 'bin_cache'})
+
+        with patch.dict('os.environ', {'GROUP_ID': '-9999'}), \
+                patch.object(botmod, 'open_database', return_value=db), \
+                patch.object(botmod, 'check', side_effect=inspect) as checked:
+            botmod.main(['--check'])
+        checked.assert_called_once()
 
     def test_required_values_are_enforced(self):
-        with self.assertRaises(RuntimeError):
-            Bot({'GROUP_ID': str(GROUP)}, FakeAPI(), sqlite3.connect(':memory:'))
-        with self.assertRaises(RuntimeError):
-            Bot({'CHANNEL_ID': str(CHANNEL)}, None, sqlite3.connect(':memory:'))
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        settings = {'GROUP_ID': str(GROUP), 'CHANNEL_ID': str(CHANNEL), 'TELEGRAM_BOT_TOKEN': 'token'}
+        for key in settings:
+            with self.subTest(missing=key), self.assertRaisesRegex(RuntimeError, key):
+                Bot({k: v for k, v in settings.items() if k != key}, None, db)
+        with self.assertRaisesRegex(ValueError, 'Turnstile requires'):
+            Bot(settings, None, db)
 
 
 if __name__ == '__main__':

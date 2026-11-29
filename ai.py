@@ -40,7 +40,7 @@ RETRY_DELAY = 1.5  # 网关超时、5xx 或 429 后的重试延时（秒），�
 AUX_TIMEOUT = 20  # 联网判定与搜索的单独超时：它们只是辅助，挂住不该让人等满 AI_TIMEOUT
 
 USAGE = '用法：@机器人 你的问题，例如 @机器人 SQLite 的 WAL 模式有什么代价？'
-NO_KEY = 'AI 问答未配置：请在 .env 设置 AI_API_KEY 后重启服务。'
+NO_KEY = 'AI 问答尚未启用，请联系管理员设置 AI_API_KEY 并重启机器人。'
 UNAVAILABLE = 'AI 服务暂时不可用，请稍后重试。'
 EMPTY = 'AI 没有返回内容，请换个问法或稍后重试。'
 SEARCH_FAILED = '本次联网搜索失败，回答基于模型已有知识。'
@@ -367,7 +367,7 @@ class AI:
     def _http_error(exc):
         code, detail = exc.code, exc.detail
         if code in (401, 403):
-            return AIError('AI 服务拒绝了凭据：请检查 .env 的 AI_API_KEY / EXA_API_KEY。', code, detail)
+            return AIError('AI 服务拒绝了凭据，请联系管理员检查 API 密钥。', code, detail)
         if code == 429:
             return AIError('AI 服务限流或额度不足，请稍后再试。', code, detail)
         if code == 404:

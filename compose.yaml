@@ -3,40 +3,15 @@ services:
     build: .
     restart: unless-stopped
     init: true
-    user: "${TGBOT_UID:-10001}:${TGBOT_GID:-10001}"
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    environment:
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
-      GROUP_ID: ${GROUP_ID:?Set GROUP_ID in .env}
-      CHANNEL_ID: ${CHANNEL_ID:?Set CHANNEL_ID in .env}
-      TELEGRAM_GROUP: ${TELEGRAM_GROUP:-}
-      TELEGRAM_CHANNEL: ${TELEGRAM_CHANNEL:-}
-      TELEGRAM_CHANNEL_URL: ${TELEGRAM_CHANNEL_URL:-}
-      VERIFY_SECONDS: ${VERIFY_SECONDS:-}
-      TURNSTILE_URL: ${TURNSTILE_URL:?Set TURNSTILE_URL in .env}
-      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:?Set TURNSTILE_SITE_KEY in .env}
-      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:?Set TURNSTILE_SECRET_KEY in .env}
-      TURNSTILE_BIND: 0.0.0.0
-      TURNSTILE_PORT: "8787"
-      DB_PATH: /var/lib/tgbot/bot.sqlite3
-      AI_API_BASE: ${AI_API_BASE:-}
-      AI_API_KEY: ${AI_API_KEY:-}
-      AI_MODEL: ${AI_MODEL:-}
-      AI_TIMEOUT: ${AI_TIMEOUT:-}
-      AI_PROMPT: ${AI_PROMPT:-}
-      AI_THINKING_STICKER: ${AI_THINKING_STICKER:-}
-      EXA_API_KEY: ${EXA_API_KEY:-}
-      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
-      TYPESAFE_MODEL: ${TYPESAFE_MODEL:-}
-      AD_THRESHOLD: ${AD_THRESHOLD:-}
     ports:
-      - "${TURNSTILE_BIND:-127.0.0.1}:${TURNSTILE_PORT:-8787}:8787"
+      - "127.0.0.1:8787:8787"
     volumes:
       - type: bind
-        source: ${TGBOT_DATA_DIR:-./data}
+        source: ./data
         target: /var/lib/tgbot
         bind:
           create_host_path: false
@@ -46,8 +21,10 @@ services:
         - python
         - -c
         - |
-          import os, urllib.request, urllib.parse
-          path = urllib.parse.urlsplit(os.environ['TURNSTILE_URL']).path or '/'
+          import sqlite3, urllib.request, urllib.parse
+          with sqlite3.connect('file:/var/lib/tgbot/bot.sqlite3?mode=ro', uri=True) as db:
+              url = db.execute("SELECT value FROM settings WHERE key='TURNSTILE_URL'").fetchone()[0]
+          path = urllib.parse.urlsplit(url).path or '/'
           with urllib.request.urlopen('http://127.0.0.1:8787' + path, timeout=3) as response:
               assert response.status == 200
       interval: 30s
