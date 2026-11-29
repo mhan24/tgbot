@@ -11,6 +11,7 @@ const lotteryTable = `CREATE TABLE IF NOT EXISTS lotteries (
 	source_chat INTEGER NOT NULL,
 	source INTEGER NOT NULL CHECK (source > 0),
 	card INTEGER NOT NULL DEFAULT 0,
+	published_at INTEGER NOT NULL DEFAULT 0,
 	options TEXT NOT NULL DEFAULT '{}',
 	comments INTEGER NOT NULL DEFAULT 0,
 	comment_target INTEGER NOT NULL DEFAULT 0,
@@ -31,7 +32,8 @@ const lotteryTable = `CREATE TABLE IF NOT EXISTS lotteries (
 	       (deadline = 0 AND target = 0 AND comment_target > 0))
 );`
 
-const lotterySchema = `CREATE UNIQUE INDEX IF NOT EXISTS lottery_card ON lotteries(chat, card) WHERE card > 0;
+const lotterySchema = `DROP INDEX IF EXISTS lottery_card;
+CREATE UNIQUE INDEX IF NOT EXISTS lottery_physical_card ON lotteries((` + lotteryCardChatSQL + `),card) WHERE card>0;
 CREATE INDEX IF NOT EXISTS lottery_open ON lotteries(chat, deadline) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS lottery_dirty ON lotteries(chat, id)
 	WHERE card = 0 OR shown_state != state OR shown_count != entrants;
@@ -98,6 +100,15 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 			return nil, err
 		}
 	}
+	var hasPublished bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lotteries') WHERE name='published_at')").Scan(&hasPublished); err != nil {
+		return nil, err
+	}
+	if !hasPublished {
+		if _, err = tx.Exec("ALTER TABLE lotteries ADD COLUMN published_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return nil, err
+		}
+	}
 	if _, err = tx.Exec(lotterySchema); err != nil {
 		return nil, err
 	}
@@ -116,6 +127,9 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 		return nil, err
 	}
 	if _, err = tx.Exec(lotteryPartnerSchema); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(lotteryPinSchema); err != nil {
 		return nil, err
 	}
 	return &lotteryStore{db}, tx.Commit()

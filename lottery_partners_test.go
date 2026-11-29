@@ -69,7 +69,7 @@ func makePartnerLottery(t *testing.T, f *lotteryChatTest, ids []int64, source in
 	if err = f.b.lotteries.SaveDraft(d, p); err != nil {
 		t.Fatal(err)
 	}
-	r, err := f.b.lotteries.ConfirmDraft(f.b.group, p, time.Now().Add(-3*time.Hour))
+	r, err := f.b.lotteries.ConfirmDraft(f.b.group, p, time.Now().Add(-3*time.Hour), nil)
 	if err != nil || !r.Awaiting {
 		t.Fatal(r, err)
 	}

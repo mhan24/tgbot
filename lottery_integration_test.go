@@ -13,7 +13,7 @@ type lotteryTestTelegram struct{ verificationTelegram }
 func (a *lotteryTestTelegram) Call(method string, p M) (any, error) {
 	if method == "getChatMember" {
 		switch num(p["user_id"]) {
-		case 1:
+		case 1, 10009:
 			return M{"status": "administrator"}, nil
 		case 98:
 			return M{"status": "left"}, nil
@@ -83,6 +83,8 @@ func (f *lotteryChatTest) create(chat int64, condition string) testDrawCard {
 	f.t.Helper()
 	sent := len(f.api.requests["sendMessage"])
 	f.command(1, chat, "/create "+condition+" 1 周边礼盒")
+	f.chooseHomePublication(chat)
+	f.wizardChoose(chat, "确认发布")
 	for i, p := range f.api.requests["sendMessage"][sent:] {
 		if p["chat_id"] != f.b.group {
 			continue
@@ -212,6 +214,7 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 	f.click(card, 12, f.b.group, card.msg)
 
 	sent := len(f.api.requests["sendMessage"])
+	edited := len(f.api.requests["editMessageText"])
 	f.api.errors = map[string]error{"editMessageText": &APIError{Code: 503, Description: "Service Unavailable"}}
 	if err := f.b.lotteryTick(); err == nil {
 		t.Fatal("failed result edit was marked successful")
@@ -223,7 +226,7 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 
 	f.api.errors["editMessageText"] = &APIError{Code: 400, Description: "Bad Request: message to edit not found"}
 	f.tick()
-	sends, edits := f.api.requests["sendMessage"], f.api.requests["editMessageText"]
+	sends, edits := f.api.requests["sendMessage"], f.api.requests["editMessageText"][edited:]
 	if len(edits) != 2 || edits[1]["text"] != first || len(sends) != sent+1 || sends[sent]["text"] != first || sends[sent]["chat_id"] != f.b.group {
 		t.Fatal("retry did not publish the original winners once in the group")
 	}
@@ -232,7 +235,7 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 		t.Fatalf("replacement card was not bound to the finished draw: %+v, %v", bound, err)
 	}
 	f.tick()
-	if len(f.api.requests["sendMessage"]) != len(sends) || len(f.api.requests["editMessageText"]) != len(edits) {
+	if len(f.api.requests["sendMessage"]) != len(sends) || len(f.api.requests["editMessageText"]) != edited+len(edits) {
 		t.Fatal("finished replacement card was published again")
 	}
 }

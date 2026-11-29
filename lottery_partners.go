@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -39,21 +38,21 @@ CREATE INDEX IF NOT EXISTS lottery_partner_queue ON lottery_partners(retry_at,lo
 CREATE TRIGGER IF NOT EXISTS lottery_partner_notice AFTER UPDATE OF card,problem ON lottery_partners
 WHEN (OLD.card=0)!=(NEW.card=0) OR OLD.problem!=NEW.problem
 BEGIN UPDATE lottery_signings SET revision=revision+1 WHERE lottery=NEW.lottery; END;
+CREATE TRIGGER IF NOT EXISTS lottery_anchor_notice AFTER UPDATE OF card ON lotteries
+WHEN NEW.card>0 AND NEW.card!=OLD.card AND json_extract(NEW.options,'$.PublishSet')
+BEGIN
+ UPDATE lottery_partners SET card=NEW.card,done=1,problem=0 WHERE lottery=NEW.id AND decision='yes' AND
+ chat=coalesce(nullif(json_extract(NEW.options,'$.PublishChat'),0),json_extract(NEW.options,'$.PublishChannel'));
+END;
 `
 
 func (b *Bot) partnerChat(ref any) (M, error) {
-	result, err := b.call("getChat", M{"chat_id": ref})
+	chat, err := b.lotteryPublishChat(ref, "")
 	if err != nil {
-		return nil, fmt.Errorf("无法读取 %v，请核对 ID 或用户名，并将机器人设为管理员。", ref)
+		return nil, err
 	}
-	chat := obj(result)
-	id := num(chat["id"])
-	if id >= 0 || id == b.group || flag(chat["is_direct_messages"]) || (chat["type"] != "group" && chat["type"] != "supergroup" && chat["type"] != "channel") {
+	if num(chat["id"]) == b.group {
 		return nil, errors.New("请选择主群以外的群或频道。")
-	}
-	bot, err := b.member(id, b.botID)
-	if err != nil || !isAdmin(bot) || (chat["type"] == "channel" && bot["status"] != "creator" && !flag(bot["can_post_messages"])) {
-		return nil, fmt.Errorf("请将机器人设为 %d 的管理员，并在频道授予发布消息权限。", id)
 	}
 	return chat, nil
 }
@@ -61,18 +60,14 @@ func (b *Bot) partnerChat(ref any) (M, error) {
 func (b *Bot) resolveLotteryPartners(value string) ([]int64, error) {
 	fields := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '，' || r == '\n' || r == ' ' || r == '\t' || r == '\r' })
 	if len(fields) == 0 || len(fields) > 5 {
-		return nil, errors.New("请填写 1 到 5 个群或频道的数字 ID 或 @用户名。")
+		return nil, errors.New("请填写 1 到 5 个群或频道的链接、数字 ID 或 @用户名。")
 	}
 	seen := make(map[int64]bool)
 	var ids []int64
 	for _, field := range fields {
-		var ref any = field
-		if !strings.HasPrefix(field, "@") {
-			n, err := strconv.ParseInt(field, 10, 64)
-			if err != nil || n >= 0 {
-				return nil, errors.New("请填写群或频道的负数 ID 或 @用户名。")
-			}
-			ref = n
+		ref, err := lotteryChatAddress(field)
+		if err != nil {
+			return nil, err
 		}
 		chat, err := b.partnerChat(ref)
 		if err != nil {
@@ -85,28 +80,6 @@ func (b *Bot) resolveLotteryPartners(value string) ([]int64, error) {
 		}
 	}
 	return ids, nil
-}
-
-func initLotteryPartners(tx *sql.Tx, id int64, partners []int64, duration, preview int64) error {
-	if len(partners) == 0 {
-		return nil
-	}
-	if duration < 0 || preview <= 0 || len(partners) > 5 {
-		return errors.New("invalid joint publication settings")
-	}
-	if _, err := tx.Exec("INSERT INTO lottery_signings(lottery,duration,preview,expires) VALUES(?,?,?,unixepoch()+604800)", id, duration, preview); err != nil {
-		return err
-	}
-	for _, chat := range partners {
-		if chat >= 0 {
-			return errors.New("invalid partner chat")
-		}
-		if _, err := tx.Exec("INSERT INTO lottery_partners(lottery,chat,token) VALUES(?,?,?)", id, chat, rand.Text()); err != nil {
-			return err
-		}
-	}
-	_, err := tx.Exec("UPDATE lotteries SET awaiting=1 WHERE id=?", id)
-	return err
 }
 
 func (b *Bot) partnerApprovalText(r lotteryRecord) (string, error) {
@@ -122,7 +95,7 @@ func (b *Bot) partnerApprovalText(r lotteryRecord) (string, error) {
 	case r.Awaiting:
 		fmt.Fprintf(&text, "抽奖 #%d 正在等待联合发布。请把对应链接发给各群或频道的管理员，会签链接 7 天内有效。", r.ID)
 	default:
-		fmt.Fprintf(&text, "抽奖 #%d 已通过全部会签，可以发送 /winlist %d 查看开奖进度。", r.ID, r.ID)
+		fmt.Fprintf(&text, "抽奖 #%d 已确认发布，可以发送 /winlist %d 查看进度。", r.ID, r.ID)
 	}
 	for rows.Next() {
 		var chat int64
@@ -132,6 +105,13 @@ func (b *Bot) partnerApprovalText(r lotteryRecord) (string, error) {
 		if err := rows.Scan(&chat, &token, &decision, &card, &problem); err != nil {
 			return "", err
 		}
+		label := strconv.FormatInt(chat, 10)
+		switch {
+		case chat == r.Options.PublishChat && r.Options.PublishChatLabel != "":
+			label = r.Options.PublishChatLabel
+		case chat == r.Options.PublishChannel && r.Options.PublishChannelLabel != "":
+			label = r.Options.PublishChannelLabel
+		}
 		switch decision {
 		case "yes":
 			status := "已同意"
@@ -140,12 +120,12 @@ func (b *Bot) partnerApprovalText(r lotteryRecord) (string, error) {
 			} else if card > 0 {
 				status = "已发布"
 			}
-			fmt.Fprintf(&text, "\n\n%d %s", chat, status)
+			fmt.Fprintf(&text, "\n\n%s %s", label, status)
 		case "no":
-			fmt.Fprintf(&text, "\n\n%d 已拒绝", chat)
+			fmt.Fprintf(&text, "\n\n%s 已拒绝", label)
 		default:
 			if r.Awaiting && r.State == "open" {
-				fmt.Fprintf(&text, "\n\n%d 待会签\nhttps://t.me/%s?start=sign_%s", chat, b.username, token)
+				fmt.Fprintf(&text, "\n\n%s 待会签\nhttps://t.me/%s?start=sign_%s", label, b.username, token)
 			}
 		}
 	}
@@ -201,7 +181,10 @@ func (b *Bot) partnerStart(msg M, payload string) error {
 	}
 	title := html.EscapeString(str(target["title"]))
 	text := fmt.Sprintf("<b>联合发布会签</b>\n目标：%s（%d）\n主群：%s（%d）\n\n%s", title, p.chat, html.EscapeString(b.groupLabel), b.group, lotteryText(r))
-	text += "\n联合发布目标：" + lotteryPartnerList(r.Options.Partners)
+	text += "\n发布位置：" + lotteryPartnerList(r.publicationTargets())
+	if r.Options.Pin {
+		text += "\n报名卡发布后会在所选位置置顶。"
+	}
 	if p.duration > 0 {
 		text += fmt.Sprintf("\n全部管理员同意后 %d 分钟开奖。", p.duration/60)
 	}
@@ -238,6 +221,15 @@ func (b *Bot) partnerCallback(q M) error {
 	if data[1] == "yes" {
 		if _, err := b.partnerChat(p.chat); err != nil {
 			return b.lotteryReceipt(q, err.Error())
+		}
+		r, err := b.lotteries.Get(b.group, p.lottery)
+		if err != nil {
+			return err
+		}
+		if r.Options.Pin {
+			if err = b.validateLotteryPin(p.chat); err != nil {
+				return b.lotteryReceipt(q, err.Error())
+			}
 		}
 	}
 	err = b.lotteries.signPartner(b.group, p, data[2], uid, data[1], time.Now().Unix())
@@ -347,11 +339,11 @@ func (b *Bot) partnerCardText(r lotteryRecord) string {
 	text := lotteryText(r)
 	if r.State == "open" {
 		link := ""
-		if group, ok := strings.CutPrefix(strconv.FormatInt(r.Chat, 10), "-100"); ok && group != "" {
+		if group, ok := strings.CutPrefix(strconv.FormatInt(r.PublicationChat(), 10), "-100"); ok && group != "" {
 			link = fmt.Sprintf("https://t.me/c/%s/%d", group, r.Card)
 		}
 		if link != "" {
-			text += fmt.Sprintf("\n\n报名者须为主群成员。<a href=\"%s\">查看主群报名卡</a>", link)
+			text += fmt.Sprintf("\n\n报名者须为主群成员。<a href=\"%s\">查看首发报名卡</a>", link)
 		} else {
 			text += "\n\n报名者须为主群成员。"
 		}

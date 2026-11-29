@@ -61,7 +61,7 @@ func (s *lotteryStore) Latest(chat int64) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
-	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND card=? AND card>0", chat, card))
+	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE "+lotteryCardChatSQL+"=? AND card=? AND card>0", chat, card))
 }
 
 func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lotteryRecord, error) {
@@ -78,7 +78,7 @@ func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard int64) error {
 		return errors.New("invalid lottery card ID")
 	}
 	var bound int64
-	return s.db.QueryRow(`UPDATE lotteries SET card=? WHERE chat=? AND id=? AND card IN (?,?)
+	return s.db.QueryRow(`UPDATE lotteries SET card=?,published_at=CASE WHEN published_at=0 THEN unixepoch() ELSE published_at END WHERE chat=? AND id=? AND card IN (?,?)
 		RETURNING card`, newCard, chat, id, oldCard, newCard).Scan(&bound)
 }
 

@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-const lotteryUsage = "发送 /create 可以分步创建抽奖。也可用完整命令直接发布，例如 /create 30m 2 月卡 或 /create 20人 2 月卡。"
+const lotteryUsage = "发送 /create 可以分步创建抽奖。也可用完整命令预填抽奖，再选发布位置，例如 /create 30m 2 月卡 或 /create 20人 2 月卡。"
 
 func lotteryKeyword(value string) (string, error) {
 	keyword := strings.TrimSpace(value)

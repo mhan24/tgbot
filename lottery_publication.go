@@ -1,0 +1,146 @@
+package main
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+)
+
+// The managed chat scopes identities, entries and activity. Telegram message IDs
+// belong to the physical destination, which the administrator chooses per draw.
+const lotteryCardChatSQL = `(CASE WHEN json_extract(options,'$.PublishSet') THEN
+	coalesce(nullif(json_extract(options,'$.PublishChat'),0),json_extract(options,'$.PublishChannel'))
+	ELSE chat END)`
+
+func (r lotteryRecord) PublicationChat() int64 {
+	if !r.Options.PublishSet {
+		return r.Chat
+	}
+	if r.Options.PublishChat != 0 {
+		return r.Options.PublishChat
+	}
+	return r.Options.PublishChannel
+}
+
+func (r lotteryRecord) publicationTargets() []int64 {
+	dest := []int64{r.PublicationChat()}
+	if r.Options.PublishSet && r.Options.PublishChannel != 0 && r.Options.PublishChannel != dest[0] {
+		dest = append(dest, r.Options.PublishChannel)
+	}
+	for _, id := range r.Options.Partners {
+		if !slices.Contains(dest, id) {
+			dest = append(dest, id)
+		}
+	}
+	return dest
+}
+
+func (r lotteryRecord) HasPublicationNotice() bool {
+	return r.PublicationChat() != r.Chat || r.Options.PublishChannel != 0 || len(r.Options.Partners) > 0
+}
+
+// Approval is checked against Telegram at confirmation, never accepted from button data or saved user input.
+func (b *Bot) publicationApprovals(o lotteryOptions, owner int64) (map[int64]bool, error) {
+	r := lotteryRecord{Chat: b.group, Options: o}
+	if owner <= 0 || r.PublicationChat() >= 0 {
+		return nil, errors.New("请先选择发布群或发布频道。")
+	}
+	if o.PublishSet && o.PublishChannel != 0 && o.PublishChannel == o.PublishChat {
+		return nil, errors.New("发布群和发布频道需要分别选择。")
+	}
+	approved := make(map[int64]bool)
+	for _, chat := range r.publicationTargets() {
+		if chat == b.group {
+			if o.PublishSet && chat == o.PublishChannel {
+				return nil, errors.New("发布频道的位置需要填写频道地址。")
+			}
+			if o.Pin {
+				if err := b.validateLotteryPin(chat); err != nil {
+					return nil, err
+				}
+			} else if o.PublishSet {
+				bot, err := b.member(chat, b.botID)
+				if err != nil {
+					return nil, errors.New("暂时无法核实机器人在主群的管理员身份，请检查权限后重试。")
+				}
+				if !isAdmin(bot) {
+					return nil, errors.New("请先将机器人设为主群管理员，再确认发布。")
+				}
+			}
+			continue
+		}
+		info, err := b.partnerChat(chat)
+		if err != nil {
+			return nil, err
+		}
+		if o.PublishSet && (chat == o.PublishChannel && info["type"] != "channel" || chat == o.PublishChat && info["type"] == "channel") {
+			return nil, errors.New("发布地址的类型已经改变，请重新选择群或频道。")
+		}
+		if o.Pin {
+			if err = b.validateLotteryPin(chat); err != nil {
+				return nil, err
+			}
+		}
+		if !o.PublishSet || chat != o.PublishChat && chat != o.PublishChannel {
+			continue
+		}
+		member, err := b.member(chat, owner)
+		if err != nil {
+			var api *APIError
+			if errors.As(err, &api) && api.Permanent() {
+				continue
+			}
+			return nil, fmt.Errorf("暂时无法核对你在 %d 的管理员身份，请重试。", chat)
+		}
+		approved[chat] = isAdmin(member)
+	}
+	return approved, nil
+}
+
+func initLotteryPublication(tx *sql.Tx, r lotteryRecord, owner, duration, preview int64, approvals map[int64]bool) (bool, error) {
+	if r.PublicationChat() >= 0 || len(r.Options.Partners) > 5 || (r.Options.PublishSet && r.Options.PublishChannel != 0 && r.Options.PublishChat == r.Options.PublishChannel) {
+		return false, errors.New("请检查发布群和发布频道。")
+	}
+	if !r.HasPublicationNotice() {
+		return false, nil
+	}
+	if duration < 0 || preview <= 0 || owner <= 0 {
+		return false, errors.New("invalid publication settings")
+	}
+	if _, err := tx.Exec("INSERT INTO lottery_signings(lottery,duration,preview,expires) VALUES(?,?,?,unixepoch()+604800)", r.ID, duration, preview); err != nil {
+		return false, err
+	}
+	awaiting := false
+	for _, chat := range r.publicationTargets() {
+		if chat == r.Chat && !r.Options.PublishSet {
+			continue
+		}
+		if chat >= 0 {
+			return false, errors.New("发布目标需要是群或频道。")
+		}
+		var decision string
+		var signer int64
+		if chat == r.Chat || (r.Options.PublishSet && (chat == r.Options.PublishChat || chat == r.Options.PublishChannel) && approvals[chat]) {
+			decision, signer = "yes", owner
+		} else {
+			awaiting = true
+		}
+		if _, err := tx.Exec("INSERT INTO lottery_partners(lottery,chat,token,decision,signer,done) VALUES(?,?,?,?,?,?)", r.ID, chat, rand.Text(), decision, signer, chat == r.Chat); err != nil {
+			return false, err
+		}
+	}
+	_, err := tx.Exec("UPDATE lotteries SET awaiting=? WHERE id=?", awaiting, r.ID)
+	return awaiting, err
+}
+
+// When publishing to several destinations, the original preview reports each
+// destination separately. Successful first posts are mirrored by the card trigger.
+func (b *Bot) reportLotteryPublication(r lotteryRecord, failed bool) error {
+	if !r.HasPublicationNotice() {
+		return nil
+	}
+	_, err := b.db.Exec("UPDATE lottery_partners SET problem=? WHERE lottery=? AND chat=? AND problem!=?", failed, r.ID, r.PublicationChat(), failed)
+	return err
+}

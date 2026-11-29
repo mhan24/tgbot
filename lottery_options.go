@@ -11,6 +11,9 @@ type lotteryOptions struct {
 	MinMessages, MinPoints, MinInvites, PointCost, CommentTarget int
 	RequireChannel                                               bool
 	Partners                                                     []int64
+	PublishSet, Pin                                              bool
+	PublishChat, PublishChannel                                  int64
+	PublishChatLabel, PublishChannelLabel                        string
 }
 
 func lotteryRulesText(r lotteryRecord) string {

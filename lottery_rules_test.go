@@ -33,6 +33,7 @@ func TestLotteryRulesWizardThroughSettlement(t *testing.T) {
 	f.wizardChoose(1, "按钮报名")
 	f.wizardChoose(1, "留言达量")
 	f.command(1, 1, "5")
+	f.chooseHomePublication(1)
 	f.wizardChoose(1, "参与条件与积分")
 	for _, rule := range []struct{ button, value string }{
 		{"个人发言门槛", "1"}, {"历史积分门槛", "2"}, {"消耗积分加权", "1"},

@@ -10,7 +10,7 @@ import (
 // publication boundary against the actual card in the chat that received the text.
 func (s *lotteryStore) messageBoostDraws(group, chat, user, message, reply, now int64) ([]int64, error) {
 	return s.ids(`WITH visible AS (
-		SELECT id, CASE WHEN chat=? THEN card ELSE
+		SELECT id, CASE WHEN `+lotteryCardChatSQL+`=? THEN card ELSE
 			(SELECT card FROM lottery_partners WHERE lottery=lotteries.id AND chat=? AND decision='yes') END AS source_card
 		FROM lotteries WHERE chat=? AND `+activityOpen+` AND json_extract(options,'$.PointCost')>0
 	)

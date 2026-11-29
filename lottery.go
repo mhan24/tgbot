@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -49,7 +50,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 		}
 	}
 	if command == "/create" {
-		return b.createLottery(msg, chat, private, args)
+		return b.createLottery(msg, chat, args)
 	}
 	if command == "/cancel" && len(args) == 0 {
 		d, err := b.lotteries.Draft(chat, uid)
@@ -106,40 +107,32 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已取消。", r.ID))
 }
 
-func (b *Bot) createLottery(msg M, chat int64, private bool, args []string) error {
-	if len(args) == 0 {
-		d, err := b.lotteries.StartDraft(chat, num(obj(msg["from"])["id"]), num(msg["message_id"]))
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+func (b *Bot) createLottery(msg M, chat int64, args []string) error {
+	var prize string
+	var slots int
+	var target int64
+	if len(args) > 0 {
+		var err error
+		prize, slots, _, target, err = parseLottery(args, time.Now())
+		if err != nil {
+			return b.lotteryReply(chat, err.Error())
 		}
-		if err != nil || d.Prompt != 0 {
-			return err
-		}
-		return b.promptDraft(d, d, "")
 	}
-	prize, slots, deadline, target, err := parseLottery(args, time.Now())
-	if err != nil {
-		return b.lotteryReply(chat, err.Error())
+	d, err := b.lotteries.StartDraft(chat, num(obj(msg["from"])["id"]), num(msg["message_id"]))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	r, err := b.lotteries.Create(b.group, chat, num(msg["message_id"]), prize, slots, deadline, target)
-	if err != nil {
+	if err != nil || d.Prompt != 0 {
 		return err
 	}
-	if r.Card == 0 {
-		if now := time.Now().Unix(); lotteryDue(r, now) {
-			r, err = b.lotteries.Finish(r.Chat, r.ID, false, now)
-			if err != nil {
-				return err
-			}
-		}
-		if err := b.publishLottery(r); err != nil {
-			return err
+	next := d
+	if len(args) > 0 {
+		next.Step, next.Prize, next.Slots, next.Condition, next.Mode = "pubgroup", prize, slots, args[0], "timed"
+		if target > 0 {
+			next.Mode = "count"
 		}
 	}
-	if private {
-		return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已发布到群里，可用 /winlist %d 查看。", r.ID, r.ID))
-	}
-	return nil
+	return b.promptDraft(d, next, "")
 }
 
 func lotteryDue(r lotteryRecord, now int64) bool {
@@ -167,16 +160,16 @@ func (b *Bot) lotteryCallback(q M) error {
 	uid, card := num(user["id"]), num(msg["message_id"])
 	chat := num(obj(msg["chat"])["id"])
 	if parseErr != nil || id <= 0 || uid <= 0 || flag(user["is_bot"]) || uid == b.botID || card <= 0 {
-		return answer("请在本群的原抽奖卡片上报名。")
+		return answer("请打开这场抽奖的原报名卡。")
 	}
 	r, err := b.lotteries.Get(b.group, id)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && chat == b.group && r.Card != card {
-		return answer("请在本群的原抽奖卡片上报名。")
+	if errors.Is(err, sql.ErrNoRows) {
+		return answer("请打开这场抽奖的原报名卡。")
 	}
 	if err != nil {
 		return err
 	}
-	if chat != b.group {
+	if chat != r.PublicationChat() || card != r.Card {
 		ok, err := b.lotteries.PartnerCard(b.group, id, chat, card)
 		if err != nil {
 			return err
@@ -186,10 +179,10 @@ func (b *Bot) lotteryCallback(q M) error {
 		}
 	}
 	if r.State != "open" || r.Awaiting || lotteryDue(r, time.Now().Unix()) {
-		return answer("报名已结束，可用 /winlist 查看。")
+		return answer("报名已结束。可在原卡片查看结果，也可私聊机器人发送 /winlist 编号。")
 	}
 	if r.Keyword != "" {
-		return answer("请在本群发送卡片上的口令报名。")
+		return answer("请在发布这场抽奖的群里发送卡片上的口令。")
 	}
 	pending, err := b.verification.Pending(uid)
 	if err != nil {
@@ -207,13 +200,13 @@ func (b *Bot) lotteryCallback(q M) error {
 	}
 	switch result {
 	case "ineligible":
-		return answer("仅本群成员可以报名。")
+		return answer("请先加入主群，再回来报名。")
 	case "joined":
 		return answer("报名成功！开奖后可在原卡片查看结果。")
 	case "duplicate":
 		return answer("你已经报名了，每人只有一个名额。")
 	case "closed":
-		return answer("报名已结束，可用 /winlist 查看。")
+		return answer("报名已结束。可在原卡片查看结果，也可私聊机器人发送 /winlist 编号。")
 	default:
 		return answer(result)
 	}
@@ -255,7 +248,7 @@ func (b *Bot) matchLotteryKeyword(msg M) (lotteryRecord, error) {
 		return lotteryRecord{}, nil
 	}
 	r, err := b.lotteries.ByKeyword(b.group, keyword, time.Now().Unix())
-	if errors.Is(err, sql.ErrNoRows) || err == nil && num(msg["message_id"]) <= r.Card {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (r.PublicationChat() != b.group || num(msg["message_id"]) <= r.Card) {
 		return lotteryRecord{}, nil
 	}
 	return r, err
@@ -272,14 +265,21 @@ func (b *Bot) lotteryKeywordEntry(r lotteryRecord, msg M) error {
 	return err
 }
 
-func (b *Bot) publishLottery(r lotteryRecord) error {
+func (b *Bot) publishLottery(r lotteryRecord) (err error) {
 	if r.Awaiting || r.State == "cancelled" && r.Card == 0 {
 		return nil
 	}
 	text, keyboard := lotteryText(r), b.lotteryMarkup(r)
+	chat := r.PublicationChat()
+	if r.HasPublicationNotice() {
+		defer func() { err = errors.Join(err, b.reportLotteryPublication(r, err != nil)) }()
+	}
+	if chat != b.group {
+		text += "\n\n报名须为主群成员：" + html.EscapeString(b.groupLabel)
+	}
 	var apiErr *APIError
 	if r.Card != 0 {
-		_, err := b.call("editMessageText", M{"chat_id": r.Chat, "message_id": r.Card, "parse_mode": "HTML", "text": text, "reply_markup": keyboard})
+		_, err := b.call("editMessageText", M{"chat_id": chat, "message_id": r.Card, "parse_mode": "HTML", "text": text, "reply_markup": keyboard})
 		if err == nil || errors.As(err, &apiErr) && apiErr.Code == 400 && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified") {
 			return b.lotteries.Published(r.Chat, r.ID, r.State, r.Count)
 		}
@@ -291,7 +291,7 @@ func (b *Bot) publishLottery(r lotteryRecord) error {
 			return err
 		}
 	}
-	card, err := b.send(r.Chat, text, M{"reply_markup": keyboard})
+	card, err := b.send(chat, text, M{"reply_markup": keyboard})
 	if err != nil {
 		return err
 	}
@@ -326,5 +326,5 @@ func (b *Bot) lotteryTick() error {
 			firstErr = err
 		}
 	}
-	return errors.Join(firstErr, b.syncLotteryPartners(), b.closeLotteryInviteLinks())
+	return errors.Join(firstErr, b.syncLotteryPartners(), b.syncLotteryPins(), b.closeLotteryInviteLinks())
 }
