@@ -51,6 +51,19 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	if command == "/create" {
 		return b.createLottery(msg, chat, private, args)
 	}
+	if command == "/cancel" && len(args) == 0 {
+		d, err := b.lotteries.Draft(chat, uid)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		reply := obj(msg["reply_to_message"])
+		if err == nil && (reply == nil || num(reply["message_id"]) == d.Prompt) {
+			if err := b.lotteries.CancelDraft(d); err != nil {
+				return err
+			}
+			return b.lotteryReply(chat, "已放弃抽奖草稿。")
+		}
+	}
 
 	var r lotteryRecord
 	var err error
@@ -95,11 +108,14 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 
 func (b *Bot) createLottery(msg M, chat int64, private bool, args []string) error {
 	if len(args) == 0 {
-		_, err := b.send(chat, lotteryUsage, M{
-			"reply_parameters": M{"message_id": num(msg["message_id"]), "allow_sending_without_reply": true},
-			"reply_markup":     M{"force_reply": true, "selective": true, "input_field_placeholder": "30m 2 月卡"},
-		})
-		return err
+		d, err := b.lotteries.StartDraft(chat, num(obj(msg["from"])["id"]), num(msg["message_id"]))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || d.Prompt != 0 {
+			return err
+		}
+		return b.promptDraft(d, d, "")
 	}
 	prize, slots, deadline, target, err := parseLottery(args, time.Now())
 	if err != nil {
@@ -130,17 +146,21 @@ func lotteryDue(r lotteryRecord, now int64) bool {
 	return r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target)
 }
 
+func (b *Bot) lotteryReceipt(q M, text string) error {
+	// Telegram can expire a receipt after the underlying action already succeeded.
+	if _, err := b.call("answerCallbackQuery", M{"callback_query_id": q["id"], "text": text}); err != nil {
+		log.Printf("lottery callback receipt: %v", err)
+	}
+	return nil
+}
+
 func (b *Bot) lotteryCallback(q M) error {
 	raw, ok := strings.CutPrefix(str(q["data"]), "lottery:join:")
 	if !ok || str(q["id"]) == "" {
 		return nil
 	}
 	answer := func(text string) error {
-		// The receipt is advisory. A stale callback must never replay an accepted entry.
-		if _, err := b.call("answerCallbackQuery", M{"callback_query_id": q["id"], "text": text}); err != nil {
-			log.Printf("lottery callback receipt: %v", err)
-		}
-		return nil
+		return b.lotteryReceipt(q, text)
 	}
 	id, parseErr := strconv.ParseInt(raw, 10, 64)
 	msg, user := obj(q["message"]), obj(q["from"])

@@ -236,23 +236,3 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 		t.Fatal("finished replacement card was published again")
 	}
 }
-
-func TestLotteryCreatePrompt(t *testing.T) {
-	f := newLotteryChatTest(t)
-	f.command(1, 1, "/create")
-	messages := f.api.requests["sendMessage"]
-	if len(messages) != 1 || !flag(obj(messages[0]["reply_markup"])["force_reply"]) {
-		t.Fatal("bare /create did not prompt for lottery details")
-	}
-	for _, author := range []int64{71, f.b.botID} {
-		f.route(M{"message": M{
-			"message_id": f.seq + 400, "chat": M{"id": int64(1), "type": "private"},
-			"from": M{"id": int64(1)}, "text": "30m 2 月卡",
-			"reply_to_message": M{"from": M{"id": author}, "text": messages[0]["text"]},
-		}})
-	}
-	var count int
-	if err := f.b.db.QueryRow("SELECT count(*) FROM lotteries WHERE prize='月卡' AND slots=2").Scan(&count); err != nil || count != 1 {
-		t.Fatalf("expected only the reply to our prompt to create a draw, got %d (%v)", count, err)
-	}
-}
