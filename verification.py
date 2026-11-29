@@ -48,11 +48,7 @@ class Verification:
           chat INTEGER NOT NULL,
           kind TEXT NOT NULL,
           nonce TEXT NOT NULL,
-          question TEXT NOT NULL,
-          answer INTEGER NOT NULL,
-          options TEXT NOT NULL,
           expires INTEGER NOT NULL,
-          attempts INTEGER NOT NULL DEFAULT 0,
           state TEXT NOT NULL DEFAULT 'challenge',
           sent INTEGER NOT NULL DEFAULT 0,
           send_attempts INTEGER NOT NULL DEFAULT 0,
@@ -67,32 +63,18 @@ class Verification:
         ''')
         self.require_schema()
 
-    def upgrade_pending_cards(self):
-        # 活跃的旧算术卡保留消息 ID，下次投递时就地换成 Turnstile，并给足验证时间。
-        now = int(time.time())
-        with self.db:
-            old = self.db.execute(
-                "SELECT uid FROM verification WHERE state='challenge' AND question<>'' "
-                "AND expires>? AND finish_attempts=0", (now,)).fetchall()
-            self.db.executemany(
-                "UPDATE verification SET nonce=?, question='', answer=0, options='[]', attempts=0, "
-                "expires=?, sent=0, send_attempts=0, retry_at=0 WHERE uid=?",
-                ((secrets.token_hex(16), now + self.bot.verify_seconds, row['uid']) for row in old))
-
     REQUIRED_COLUMNS = frozenset({
-        'uid', 'chat', 'kind', 'nonce', 'question', 'answer', 'options', 'expires',
-        'attempts', 'state', 'sent', 'send_attempts', 'card', 'restored', 'restore_attempts',
+        'uid', 'chat', 'kind', 'nonce', 'expires', 'state', 'sent',
+        'send_attempts', 'card', 'restored', 'restore_attempts',
         'approved', 'approve_attempts', 'finish_attempts', 'retry_at', 'updated'})
 
     def require_schema(self):
         """不接受其他版本的验证表：没有迁移分支，结构不符时直接拒绝启动。"""
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(verification)')}
-        missing = self.REQUIRED_COLUMNS - columns
-        if missing:
-            raise RuntimeError(
-                'verification table has an incompatible schema; missing columns: '
-                + ', '.join(sorted(missing))
-                + '. Restore or migrate the database before restarting.')
+        differing = columns ^ self.REQUIRED_COLUMNS
+        if differing:
+            raise RuntimeError('verification table has an incompatible schema; differing columns: '
+                               + ', '.join(sorted(differing)))
 
     # --- 入口 -------------------------------------------------------------
 
@@ -166,13 +148,6 @@ class Verification:
     def pending(self, uid):
         row = self.db.execute("SELECT 1 FROM verification WHERE uid=? AND state='challenge'", (uid,)).fetchone()
         return bool(row)
-
-    def callback(self, query):
-        """旧版卡片可能仍在聊天中，只提示用户打开更新后的卡片。"""
-        if not (query.get('data') or '').startswith('v:'):
-            return False
-        self._answer(query, '验证方式已更新，请打开最新卡片中的人机验证。')
-        return True
 
     def open_private(self, uid, chat, payload):
         """从群内卡片跳转私聊后，只向当前挑战的本人展示 Mini App。"""
@@ -269,11 +244,9 @@ class Verification:
             # 旧卡片还留在聊天里（超时后重新申请、或换了入群方式）：先标失效再发新卡片，
             # 避免两张卡片同时可点、状态互相覆盖。
             self._edit_card(uid, CONCLUDED['superseded'])
-        # 兼容现有数据库中带 NOT NULL 约束的旧算术题字段。
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO verification(uid,chat,kind,nonce,question,answer,options,expires,updated) "
-                "VALUES(?,?,?,?,'',0,'[]',?,?)",
+                "INSERT OR REPLACE INTO verification(uid,chat,kind,nonce,expires,updated) VALUES(?,?,?,?,?,?)",
                 (uid, chat, kind, secrets.token_hex(16), now + self.bot.verify_seconds, now))
         row = self.db.execute('SELECT * FROM verification WHERE uid=?', (uid,)).fetchone()
         if kind == 'member':
@@ -291,26 +264,13 @@ class Verification:
     def _deliver(self, row):
         uid = row['uid']
         try:
-            card = row['card']
-            content = {'text': self._card_text(row),
-                       'reply_markup': self._keyboard(row, private=row['kind'] == 'request')}
-            if card:
-                try:
-                    self.bot.call('editMessageText', chat_id=row['chat'], message_id=card,
-                                  parse_mode='HTML', **content)
-                except APIError as exc:
-                    if not exc.permanent:
-                        raise
-                    if 'message is not modified' not in exc.description.lower():
-                        card = 0  # 无法编辑原消息时重新发送。
-            if not card:
-                sent = self.bot.send(row['chat'], **content)
-                card = int(sent.get('message_id') or 0)
+            sent = self.bot.send(row['chat'], self._card_text(row),
+                                 reply_markup=self._keyboard(row, private=row['kind'] == 'request'))
         except APIError as exc:
             attempts = row['send_attempts'] + 1
             LOG.warning('Verification delivery failed uid=%s code=%s attempt=%s', uid, exc.code, attempts)
             if exc.permanent or attempts >= DELIVERY_ATTEMPTS:
-                self._fail(dict(row, send_attempts=attempts), 'delivery_failed')
+                self._fail(row, 'delivery_failed')
                 return
             with self.db:
                 self.db.execute('UPDATE verification SET send_attempts=?, retry_at=? WHERE uid=?',
@@ -318,7 +278,7 @@ class Verification:
             return
         with self.db:
             self.db.execute('UPDATE verification SET sent=1, send_attempts=send_attempts+1, retry_at=0, '
-                            'card=? WHERE uid=?', (card, uid))
+                            'card=? WHERE uid=?', (int(sent.get('message_id') or 0), uid))
 
     def _fail(self, row, reason):
         """结束一个未通过的验证：拒绝申请或移出成员；失败时标记过期并重试。"""
@@ -476,15 +436,6 @@ class Verification:
             button = {'text': '私聊完成人机验证', 'url': f'https://t.me/{self.bot.username}?start=verify_{nonce}'}
         rows.append([button])
         return {'inline_keyboard': rows}
-
-    def _answer(self, query, text):
-        callback_id = query.get('id')
-        if not callback_id:
-            return
-        try:
-            self.bot.call('answerCallbackQuery', callback_query_id=callback_id, text=text, show_alert=True)
-        except APIError as exc:
-            LOG.info('Callback acknowledgement failed code=%s', exc.code)
 
     def _edit_card(self, uid, text):
         """按库里记录的卡片 id 改文案并去掉按钮；卡片已被删除等失败只记日志。"""

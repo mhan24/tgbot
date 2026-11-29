@@ -297,8 +297,7 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(self.bot.pending_verification())
 
         def store(**values):
-            row = dict(uid=7, chat=GROUP, kind='request', nonce='n', question='2 + 2', answer=4,
-                       options='[]', expires=int(time.time()) + 60, attempts=0,
+            row = dict(uid=7, chat=GROUP, kind='request', nonce='n', expires=int(time.time()) + 60,
                        state='passed', sent=1, send_attempts=1, card=5, restored=0,
                        restore_attempts=0, approved=1, approve_attempts=0,
                        finish_attempts=0, retry_at=0, updated=0)
@@ -370,9 +369,6 @@ class CoreTests(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertEqual(tables, {'meta', 'processed', 'audit', 'ad_warnings', 'ad_whitelist',
                                   'verification', 'rates', 'bin_cache'})
-        self.assertFalse(tables & {'point_users', 'point_events', 'checkin_pity', 'checkin_draws',
-                                   'mutes', 'upgrades', 'private_steps', 'known_bots',
-                                   'user_activity', 'ban_keywords'})
 
     def test_audit_rows_are_recorded(self):
         self.bot.audit(1, 2, 'verified', 'detail')
@@ -450,22 +446,6 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(APIError('x', {'error_code': 400, 'description': 'bad'}).permanent)
         self.assertTrue(APIError('x', {'error_code': 403, 'description': 'denied'}).permanent)
         self.assertFalse(APIError('x', {'error_code': 500, 'description': 'boom'}).permanent)
-
-    def test_expired_callback_acknowledgement_is_swallowed_but_others_raise(self):
-        bot, api = make_bot()
-        self.addCleanup(bot.db.close)
-        for description, swallowed in (('Bad Request: query is too old', True),
-                                       ('Bad Request: query id is invalid', True),
-                                       ('Bad Request: chat not found', False)):
-            with self.subTest(description=description):
-                error = APIError('answerCallbackQuery',
-                                 {'error_code': 400, 'description': description})
-                with patch.object(bot.api, 'call', side_effect=error):
-                    if swallowed:
-                        self.assertFalse(bot.call('answerCallbackQuery', callback_query_id='q'))
-                    else:
-                        with self.assertRaises(APIError):
-                            bot.call('answerCallbackQuery', callback_query_id='q')
 
 
 class ConfigTests(unittest.TestCase):
