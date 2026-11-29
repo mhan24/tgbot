@@ -89,6 +89,7 @@ func TestLotteryMessagesPointsAndCommentDraw(t *testing.T) {
 	if err != nil || result != "closed" {
 		t.Fatal(result, err)
 	}
+	markTestEntrantsWithPhotos(t, b.lotteries, r.ID)
 	got, err := b.lotteries.Finish(b.group, r.ID, false, at+130)
 	if err != nil || got.Comments != 4 || got.State != "drawn" || len(got.Winners) != 1 || got.Winners[0].UID != 2 {
 		t.Fatal(got, err)

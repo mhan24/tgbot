@@ -78,7 +78,7 @@ func (b *Bot) promptDraft(old, next lotteryDraft, hint string) error {
 		}
 		text = fmt.Sprintf("<b>抽奖预览</b>\n奖品：%s\n中奖名额：%d 人\n报名：%s\n开奖：%s\n报名资格：%s 的成员%s",
 			prizes, next.Slots, entry, when, html.EscapeString(b.groupLabel), lotteryRulesText(lotteryRecord{Options: next.Options}))
-		text += "\n\n" + publicationSummary(next.Options)
+		text += "\n" + lotteryAvatarRule + "\n\n" + publicationSummary(next.Options)
 		if next.Options.Pin {
 			text += "\n置顶报名卡：是"
 		} else {

@@ -220,6 +220,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("full draw still matched its keyword", err)
 	}
+	markTestEntrantsWithPhotos(t, s, r.ID)
 	if _, err := s.Finish(group, r.ID, false, now.Unix()); err != nil {
 		t.Fatal(err)
 	}

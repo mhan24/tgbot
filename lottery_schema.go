@@ -132,5 +132,18 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 	if _, err = tx.Exec(lotteryPinSchema); err != nil {
 		return nil, err
 	}
+	var hasAvatarChecks bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lottery_avatar_checks')").Scan(&hasAvatarChecks); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(lotteryAvatarSchema); err != nil {
+		return nil, err
+	}
+	if !hasAvatarChecks {
+		// Existing registration cards need the new rule even when nobody else joins.
+		if _, err = tx.Exec("UPDATE lotteries SET shown_count=-1 WHERE state='open' AND card>0"); err != nil {
+			return nil, err
+		}
+	}
 	return &lotteryStore{db}, tx.Commit()
 }

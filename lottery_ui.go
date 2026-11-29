@@ -12,6 +12,8 @@ import (
 )
 
 const lotteryUsage = "发送 /create 可以分步创建抽奖。也可用完整命令预填抽奖，再选发布位置，例如 /create 30m 2 月卡 或 /create 20人 2 月卡。"
+const lotteryAvatarRule = "开奖时，只有头像对机器人可见的报名者才有机会中奖。"
+const lotteryAvatarChecking = "报名已截止，正在核对报名者的头像，核对完成后公布结果。"
 
 func lotteryKeyword(value string) (string, error) {
 	keyword := strings.TrimSpace(value)
@@ -104,7 +106,10 @@ func lotteryText(r lotteryRecord) string {
 	text.WriteString(lotteryRulesText(r))
 	switch r.State {
 	case "open":
-		if r.Awaiting {
+		text.WriteString("\n" + lotteryAvatarRule)
+		if lotteryDue(r, time.Now().Unix()) {
+			text.WriteString("\n\n" + lotteryAvatarChecking)
+		} else if r.Awaiting {
 			text.WriteString("\n\n等待合作群或频道的管理员确认。全部确认后开放报名。")
 		} else if r.Keyword != "" {
 			fmt.Fprintf(&text, "\n\n在参与本场抽奖的群里单独发送以下口令即可报名，每人限一次。\n<code>%s</code>", html.EscapeString(r.Keyword))
@@ -115,13 +120,20 @@ func lotteryText(r lotteryRecord) string {
 		text.WriteString("\n\n本次抽奖已取消。")
 	case "drawn":
 		if len(r.Winners) == 0 {
-			text.WriteString("\n\n已开奖。无人报名，本次没有中奖者。")
+			if r.Count == 0 {
+				text.WriteString("\n\n已开奖。无人报名，本次没有中奖者。")
+			} else {
+				text.WriteString("\n\n已开奖。机器人未看到任何报名者的头像，本次无人中奖。")
+			}
 			break
 		}
 		text.WriteString("\n\n已开奖。🏆 <b>中奖名单</b>")
 		if len(r.Options.Prizes) == 0 {
 			for i, winner := range r.Winners {
 				writeLotteryWinner(&text, i, winner)
+			}
+			if len(r.Winners) < r.Slots {
+				fmt.Fprintf(&text, "\n剩余 %d 份未抽出", r.Slots-len(r.Winners))
 			}
 			break
 		}
@@ -145,12 +157,4 @@ func lotteryText(r lotteryRecord) string {
 func writeLotteryWinner(text *strings.Builder, i int, winner lotteryWinner) {
 	name := clipRunes(strings.Join(strings.Fields(winner.Name), " "), 20)
 	fmt.Fprintf(text, "\n%d. %s", i+1, adMemberLink(winner.UID, M{"first_name": name}))
-}
-
-func lotteryKeyboard(r lotteryRecord) M {
-	rows := [][]M{}
-	if r.State == "open" && !r.Awaiting && r.Keyword == "" {
-		rows = append(rows, []M{{"text": "🎟 报名抽奖", "callback_data": fmt.Sprintf("lottery:join:%d", r.ID)}})
-	}
-	return M{"inline_keyboard": rows}
 }

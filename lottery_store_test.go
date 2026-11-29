@@ -87,9 +87,10 @@ func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
 	if ids, err := s.Dirty(chat); err != nil || slices.Contains(ids, first.ID) {
 		t.Fatal("synchronized signup card still queued", ids, err)
 	}
-	if ids, err := s.Due(chat, 1000); err != nil || len(ids) != 3 {
+	if ids, err := s.Due(chat, 1000, 0); err != nil || len(ids) != 3 {
 		t.Fatal("due draw with or without card not scheduled", ids, err)
 	}
+	markTestEntrantsWithPhotos(t, s, first.ID)
 	finished, err := s.Finish(chat, first.ID, true, 1000)
 	if err != nil || finished.State != "drawn" || !reflect.DeepEqual(finished.Winners, []lotteryWinner{{UID: 71, Name: "报名人"}}) {
 		t.Fatal("overdue draw was cancelled or winner missing", finished, err)
@@ -140,6 +141,7 @@ func TestLotteryStoreConcurrentJoinAndFinish(t *testing.T) {
 	if err != nil || got.Count != 12 || joined.Load() != 12 {
 		t.Fatal("capacity was not enforced", got, joined.Load(), err)
 	}
+	markTestEntrantsWithPhotos(t, s, r.ID)
 	var winners [4][]lotteryWinner
 	for i := range winners {
 		workers.Add(1)

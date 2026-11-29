@@ -66,28 +66,7 @@ func lotteryPrizeList(prizes []lotteryPrize) string {
 	return strings.Join(lines, "\n")
 }
 
-// Uniform draws need only the selected tickets, even when a timed draw has many entrants.
-func uniformLotteryTickets(count, seats int) ([]int64, error) {
-	swaps := make(map[int64]int64)
-	ticketAt := func(i int64) int64 {
-		if seat, ok := swaps[i]; ok {
-			return seat
-		}
-		return i
-	}
-	tickets := make([]int64, 0, seats)
-	for i := range seats {
-		remaining := int64(count - i)
-		x, err := rand.Int(rand.Reader, big.NewInt(remaining))
-		if err != nil {
-			return nil, err
-		}
-		index := x.Int64() + 1
-		tickets = append(tickets, ticketAt(index))
-		swaps[index] = ticketAt(remaining)
-	}
-	return tickets, nil
-}
+var errLotteryPhotoChecksIncomplete = errors.New("lottery entrant photo checks are incomplete")
 
 type lotteryWeightGroup struct {
 	boosts  uint
@@ -96,29 +75,31 @@ type lotteryWeightGroup struct {
 
 // Entries with the same boost count share a range. Only the total and a scratch
 // value are expanded to arbitrary precision, even if thousands of people spent points.
-func weightedLotteryTickets(tx *sql.Tx, r lotteryRecord, seats int) ([]int64, error) {
-	var boosted bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM lottery_entry_weights WHERE lottery=?)", r.ID).Scan(&boosted); err != nil {
-		return nil, err
-	}
-	if !boosted {
-		return uniformLotteryTickets(r.Count, seats)
-	}
-	rows, err := tx.Query(`SELECT e.ticket, COALESCE(w.boosts,0), CASE WHEN w.boosts IS NULL THEN 0 ELSE (
+func eligibleLotteryTickets(tx *sql.Tx, r lotteryRecord) ([]int64, error) {
+	rows, err := tx.Query(`SELECT c.has_photo, e.ticket, COALESCE(w.boosts,0), CASE WHEN w.boosts IS NULL THEN 0 ELSE (
 		SELECT count(*) FROM lottery_point_spends p WHERE p.lottery=e.lottery AND p.uid=e.uid
-	) END FROM lottery_entries e LEFT JOIN lottery_entry_weights w ON w.lottery=e.lottery AND w.uid=e.uid
-		WHERE e.lottery=? ORDER BY e.ticket`, r.ID)
+	) END FROM lottery_entries e LEFT JOIN lottery_avatar_checks c ON c.lottery=e.lottery AND c.uid=e.uid
+		LEFT JOIN lottery_entry_weights w ON w.lottery=e.lottery AND w.uid=e.uid AND ?
+		WHERE e.lottery=? ORDER BY e.ticket`, r.Options.PointCost > 0, r.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	indexes := map[uint]int{}
 	var groups []lotteryWeightGroup
-	n := 0
+	totalEntries, eligible := 0, 0
 	for rows.Next() {
+		totalEntries++
+		var hasPhoto sql.NullBool
 		var ticket, boosts, receipts int64
-		if err := rows.Scan(&ticket, &boosts, &receipts); err != nil {
+		if err := rows.Scan(&hasPhoto, &ticket, &boosts, &receipts); err != nil {
 			return nil, err
+		}
+		if !hasPhoto.Valid {
+			return nil, errLotteryPhotoChecksIncomplete
+		}
+		if !hasPhoto.Bool {
+			continue
 		}
 		// Reject corrupt exponents before allocating: each doubling has a paid receipt.
 		if boosts < 0 || boosts != receipts || int64(uint(boosts)) != boosts {
@@ -132,12 +113,12 @@ func weightedLotteryTickets(tx *sql.Tx, r lotteryRecord, seats int) ([]int64, er
 			groups = append(groups, lotteryWeightGroup{boosts: exp})
 		}
 		groups[i].tickets = append(groups[i].tickets, ticket)
-		n++
+		eligible++
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if n != r.Count {
+	if totalEntries != r.Count {
 		return nil, errors.New("lottery entrant count changed during draw")
 	}
 	var total, weight big.Int
@@ -145,6 +126,7 @@ func weightedLotteryTickets(tx *sql.Tx, r lotteryRecord, seats int) ([]int64, er
 		weight.Lsh(weight.SetInt64(int64(len(group.tickets))), group.boosts)
 		total.Add(&total, &weight)
 	}
+	seats := min(r.Slots, eligible)
 	tickets := make([]int64, 0, seats)
 	for range seats {
 		offset, err := rand.Int(rand.Reader, &total)

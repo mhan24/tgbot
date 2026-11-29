@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type lotteryOptions struct {
@@ -49,11 +50,13 @@ func lotteryPartnerList(ids []int64) string {
 }
 
 func (b *Bot) lotteryMarkup(r lotteryRecord) M {
-	kb := lotteryKeyboard(r)
-	if r.State != "open" || r.Awaiting {
-		return kb
+	rows := [][]M{}
+	if r.State != "open" || r.Awaiting || lotteryDue(r, time.Now().Unix()) {
+		return M{"inline_keyboard": rows}
 	}
-	rows := kb["inline_keyboard"].([][]M)
+	if r.Keyword == "" {
+		rows = append(rows, []M{{"text": "🎟 报名抽奖", "callback_data": fmt.Sprintf("lottery:join:%d", r.ID)}})
+	}
 	if r.Options.RequireChannel && b.channelURL != "" {
 		rows = append(rows, []M{{"text": "关注关联频道", "url": b.channelURL}})
 	}
@@ -63,6 +66,5 @@ func (b *Bot) lotteryMarkup(r lotteryRecord) M {
 	if r.Options.PointCost > 0 {
 		rows = append(rows, []M{{"text": fmt.Sprintf("用 %d 积分将权重翻倍", r.Options.PointCost), "callback_data": fmt.Sprintf("lottery:boost:%d", r.ID)}})
 	}
-	kb["inline_keyboard"] = rows
-	return kb
+	return M{"inline_keyboard": rows}
 }
