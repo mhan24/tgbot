@@ -23,6 +23,7 @@ class TurnstileTests(unittest.TestCase):
         self.complete = Mock(return_value=(200, '验证成功'))
         self.challenge = 'a' * 32
         self.payload = {'initData': signed(), 'token': 'widget-response', 'challenge': self.challenge}
+        self.payload['answer'] = str(turnstile._math_question('bot-token', 12, self.challenge)[1])
         self.result = {'success': True, 'hostname': 'verify.example.com', 'action': 'group_join',
                        'cdata': self.challenge}
 
@@ -51,6 +52,28 @@ class TurnstileTests(unittest.TestCase):
             self.assertEqual(self.verify()[0], 503)
         self.complete.assert_not_called()
 
+    def test_fetch_question_requires_signed_user_and_never_admits(self):
+        self.payload = {'initData': signed(), 'challenge': self.challenge, 'operation': 'question'}
+        with patch('httpjson.post') as post:
+            status, body = self.verify()
+            self.assertEqual(status, 200)
+            self.assertEqual(set(body), {'question'})
+            self.assertEqual(self.verify(), (status, body))
+            self.payload['initData'] = ''
+            self.assertEqual(self.verify()[0], 401)
+            post.assert_not_called()
+        self.complete.assert_not_called()
+
+    def test_valid_turnstile_requires_correct_server_side_answer(self):
+        with patch('httpjson.post', return_value=self.result):
+            for bad in (None, True, '3.5', '-1', '999', ' ', [4]):
+                with self.subTest(answer=bad):
+                    self.payload['answer'] = bad
+                    self.assertEqual(self.verify()[0], 422)
+            del self.payload['answer']
+            self.assertEqual(self.verify()[0], 422)
+        self.complete.assert_not_called()
+
     def test_http_page_and_successful_submission(self):
         server = turnstile.start_server('https://verify.example.com/join', 'site-key', 'secret',
                                         'bot-token', 0, self.complete)
@@ -60,7 +83,14 @@ class TurnstileTests(unittest.TestCase):
         with urlopen(url + '?challenge=' + self.challenge, timeout=3) as page:
             self.assertEqual(page.headers.get('Cache-Control'), 'no-store')
             self.assertIn('data-sitekey="site-key"', page.read().decode())
-        request = Request(url, data=json.dumps(self.payload).encode(),
+        question_request = Request(url, data=json.dumps({'operation': 'question', 'initData': signed(),
+                                                        'challenge': self.challenge}).encode(),
+                                   headers={'Content-Type': 'application/json'})
+        with urlopen(question_request, timeout=3) as resp:
+            left, operator, right = json.load(resp)['question'].split()
+        self.assertIn(operator, ('+', '−'))
+        answer = int(left) + int(right) if operator == '+' else int(left) - int(right)
+        request = Request(url, data=json.dumps(dict(self.payload, answer=str(answer))).encode(),
                           headers={'Content-Type': 'application/json'})
         with patch('httpjson.post', return_value=self.result) as post, urlopen(request, timeout=3) as resp:
             self.assertEqual(json.load(resp), {'message': '验证成功'})
