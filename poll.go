@@ -1,0 +1,230 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"time"
+)
+
+type completionJob struct {
+	uid      int64
+	nonce    string
+	deadline time.Time
+	reply    chan completionResult
+}
+type completionResult struct {
+	status  int
+	message string
+}
+type pollResult struct {
+	updates any
+	err     error
+}
+
+func (b *Bot) submitCompletion(uid int64, nonce string) (int, string) {
+	const busy = "机器人暂时繁忙，请稍后重试。"
+	job := completionJob{uid: uid, nonce: nonce, deadline: time.Now().Add(45 * time.Second), reply: make(chan completionResult, 1)}
+	select {
+	case b.jobs <- job:
+	default:
+		return 503, busy
+	}
+	timer := time.NewTimer(time.Until(job.deadline))
+	defer timer.Stop()
+	select {
+	case r := <-job.reply:
+		return r.status, r.message
+	case <-timer.C:
+		return 503, busy
+	}
+}
+func (b *Bot) finish(job completionJob) {
+	if time.Now().Before(job.deadline) {
+		status, msg := b.verification.Complete(job.uid, job.nonce)
+		job.reply <- completionResult{status, msg}
+	}
+}
+func (b *Bot) maintenance() {
+	now := time.Now()
+	for _, task := range []struct {
+		name   string
+		period time.Duration
+		run    func() error
+	}{
+		{"verification", time.Second, b.verification.Tick}, {"ads", time.Second, b.ads.Drain},
+		{"processed", 10 * time.Minute, func() error {
+			_, err := b.db.Exec("DELETE FROM processed WHERE id <= (SELECT max(id)-5000 FROM processed)")
+			return err
+		}},
+		{"audit", time.Hour, func() error {
+			_, err := b.db.Exec("DELETE FROM audit WHERE at < ?", now.AddDate(0, 0, -30).Unix())
+			return err
+		}},
+		{"bin_cache", 24 * time.Hour, b.bin.Prune},
+	} {
+		if now.Before(b.maintenanceAt[task.name]) {
+			continue
+		}
+		after := task.period
+		if err := task.run(); err != nil {
+			after = 30 * time.Second
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				after = max(after, time.Duration(apiErr.RetryAfter)*time.Second)
+			}
+			log.Printf("maintenance %s: %v", task.name, err)
+		}
+		b.maintenanceAt[task.name] = time.Now().Add(after)
+	}
+}
+
+func (b *Bot) checkpoint(update M, started int64) error {
+	id := num(update["update_id"])
+	if id < 0 || update["update_id"] == nil {
+		return errors.New("invalid Telegram update ID")
+	}
+	eventTime := started
+	for _, key := range []string{"message", "edited_message", "chat_member", "chat_join_request"} {
+		if event := obj(update[key]); event != nil {
+			if event["edit_date"] != nil {
+				eventTime = num(event["edit_date"])
+			} else if event["date"] != nil {
+				eventTime = num(event["date"])
+			}
+			break
+		}
+	}
+	var seen bool
+	if err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM processed WHERE id=?)", id).Scan(&seen); err != nil {
+		return err
+	}
+	if !seen && eventTime >= started {
+		if err := b.dispatch(update); err != nil {
+			return err
+		}
+	}
+	tx, err := b.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT OR IGNORE INTO processed(id) VALUES(?)", id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(key,value) VALUES('offset',?)", id+1); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A single outstanding getUpdates call leaves the event loop free to process web
+// completions and retries. Telegram sees the next offset only after SQLite commits.
+func (b *Bot) poll(ctx context.Context) error {
+	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?)", time.Now().Unix()); err != nil {
+		return err
+	}
+	var started, offset int64
+	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
+		return err
+	}
+	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='offset'").Scan(&offset); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	result := make(chan pollResult, 1)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	next := time.NewTimer(0)
+	defer next.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case job := <-b.jobs:
+			b.finish(job)
+		case <-tick.C:
+			b.maintenance()
+		case <-next.C:
+			go func(from int64) {
+				params := M{"offset": from, "timeout": 20, "allowed_updates": []string{"message", "edited_message", "chat_member", "chat_join_request"}}
+				var r any
+				var err error
+				if client, ok := b.api.(interface {
+					CallContext(context.Context, string, M) (any, error)
+				}); ok {
+					r, err = client.CallContext(ctx, "getUpdates", params)
+				} else {
+					r, err = b.api.Call("getUpdates", params)
+				}
+				result <- pollResult{r, err}
+			}(offset)
+		case batch := <-result:
+			if ctx.Err() != nil {
+				return nil
+			}
+			err := batch.err
+			if err == nil {
+				for _, entry := range list(batch.updates) {
+					update := obj(entry)
+					err = b.checkpoint(update, started)
+					if err != nil {
+						break
+					}
+					offset = num(update["update_id"]) + 1
+					select {
+					case job := <-b.jobs:
+						b.finish(job)
+					default:
+					}
+					if ctx.Err() != nil {
+						return nil
+					}
+				}
+			}
+			var delay time.Duration
+			if err != nil {
+				delay = 5 * time.Second
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					delay = time.Duration(min(max(apiErr.RetryAfter, 3), 60)) * time.Second
+				}
+				log.Printf("poll: %v; retry in %s", err, delay)
+			}
+			next.Reset(delay)
+		}
+	}
+}
+
+func (b *Bot) run(ctx context.Context) error {
+	webhook, err := b.identify()
+	if err != nil {
+		return err
+	}
+	if webhook {
+		return errors.New("existing Telegram webhook configured; clear it before starting long polling")
+	}
+	handler, err := newTurnstileHandler(b.cfg, b.submitCompletion)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", ":8787")
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 65 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { err := server.Serve(listener); stopped <- err; cancel() }()
+	log.Printf("Started %s", b.status())
+	err = b.poll(ctx)
+	server.Close()
+	if serveErr := <-stopped; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return fmt.Errorf("verification HTTP: %w", serveErr)
+	}
+	return err
+}

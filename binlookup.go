@@ -1,0 +1,195 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+const binUsage = "用法：/bin 45717360（6–8 位数字）。"
+
+var errBinUnavailable = errors.New("BIN 查询服务暂时不可用，请稍后重试。")
+var binLevels = regexp.MustCompile(`(?i)BUSINESS|CORPORATE|PLATINUM|GOLD|CLASSIC|SIGNATURE|INFINITE|WORLD|PREMIER|PREMIUM`)
+var binCommercial = regexp.MustCompile(`(?i)BUSINESS|CORPORATE|COMMERCIAL`)
+var binFunding = map[string]string{"credit": "贷记", "debit": "借记", "charge": "签账", "prepaid": "预付"}
+var binCurrency = map[string]string{"CNY": "人民币", "USD": "美元", "EUR": "欧元", "GBP": "英镑", "JPY": "日元", "HKD": "港币", "TWD": "新台币", "KRW": "韩元", "SGD": "新加坡元", "AUD": "澳元"}
+
+type BinLookup struct {
+	db          *sql.DB
+	url         string
+	mu          sync.Mutex
+	failedUntil time.Time
+}
+
+func NewBinLookup(db *sql.DB) (*BinLookup, error) {
+	_, err := db.Exec("CREATE TABLE IF NOT EXISTS bin_cache(bin TEXT PRIMARY KEY, fetched INTEGER, payload TEXT NOT NULL)")
+	if err != nil {
+		return nil, err
+	}
+	return &BinLookup{db: db, url: "https://lookup.binlist.net/"}, nil
+}
+
+func (b *BinLookup) Prune() error {
+	_, err := b.db.Exec("DELETE FROM bin_cache WHERE fetched < ?", time.Now().Add(-7*24*time.Hour).Unix())
+	return err
+}
+
+type binPayload struct {
+	Version   int    `json:"v"`
+	Scheme    string `json:"scheme"`
+	Brand     string `json:"brand"`
+	Type      string `json:"type"`
+	Prepaid   bool   `json:"prepaid"`
+	Country   string `json:"country"`
+	Emoji     string `json:"emoji"`
+	Alpha2    string `json:"alpha2"`
+	Currency  string `json:"currency"`
+	BankName  string `json:"bank_name"`
+	BankURL   string `json:"bank_url"`
+	BankPhone string `json:"bank_phone"`
+}
+
+func cleanBinValue(v any) string {
+	text := strings.TrimSpace(str(v))
+	if strings.EqualFold(text, "unknown") {
+		return ""
+	}
+	return text
+}
+
+func normalizeBin(data M) binPayload {
+	c, b := obj(data["country"]), obj(data["bank"])
+	return binPayload{
+		Version: 2, Scheme: cleanBinValue(data["scheme"]), Brand: cleanBinValue(data["brand"]),
+		Type: cleanBinValue(data["type"]), Prepaid: flag(data["prepaid"]),
+		Country: cleanBinValue(c["name"]), Emoji: cleanBinValue(c["emoji"]),
+		Alpha2: cleanBinValue(c["alpha2"]), Currency: cleanBinValue(c["currency"]),
+		BankName: cleanBinValue(b["name"]), BankURL: cleanBinValue(b["url"]), BankPhone: cleanBinValue(b["phone"]),
+	}
+}
+
+func (b *BinLookup) Query(args []string) (string, error) {
+	var digits strings.Builder
+	for _, arg := range args {
+		for _, r := range arg {
+			if r >= '0' && r <= '9' {
+				digits.WriteRune(r)
+			}
+		}
+	}
+	number := digits.String()
+	if len(number) < 6 || len(number) > 8 {
+		return "", errors.New(binUsage)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var fetched int64
+	var raw string
+	now := time.Now()
+	err := b.db.QueryRow("SELECT fetched,payload FROM bin_cache WHERE bin=?", number).Scan(&fetched, &raw)
+	if err == nil {
+		var cached binPayload
+		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.Version == 2 && cached.Scheme != "" {
+			return cached.format(number), nil
+		}
+		if _, err = b.db.Exec("DELETE FROM bin_cache WHERE bin=?", number); err != nil {
+			return "", errBinUnavailable
+		}
+	} else if err != sql.ErrNoRows {
+		return "", errBinUnavailable
+	}
+	if now.Before(b.failedUntil) {
+		return "", errBinUnavailable
+	}
+	notListed := fmt.Errorf("BIN %s 未收录，请确认号码后重试。", number)
+	data, err := httpJSON(http.MethodGet, b.url+number, nil, map[string]string{"Accept-Version": "3"}, 6*time.Second)
+	if err != nil {
+		var status *HTTPStatus
+		if errors.As(err, &status) && status.Code == 404 {
+			return "", notListed
+		}
+		b.failedUntil = time.Now().Add(30 * time.Second)
+		if status != nil && status.Code == 429 {
+			return "", errors.New("BIN 查询上游限流，请稍后再试。")
+		}
+		return "", errBinUnavailable
+	}
+	if str(data["scheme"]) == "" {
+		return "", notListed
+	}
+	p := normalizeBin(data)
+	encoded, err := json.Marshal(p)
+	if err != nil {
+		return "", errBinUnavailable
+	}
+	_, err = b.db.Exec("INSERT OR REPLACE INTO bin_cache(bin,fetched,payload) VALUES(?,?,?)", number, time.Now().Unix(), string(encoded))
+	if err != nil {
+		return "", errBinUnavailable
+	}
+	return p.format(number), nil
+}
+
+func binTitle(s string) string {
+	newWord := true
+	return strings.Map(func(c rune) rune {
+		start := newWord
+		newWord = !unicode.IsLetter(c)
+		if start {
+			return unicode.ToTitle(c)
+		}
+		return unicode.ToLower(c)
+	}, s)
+}
+
+func (p binPayload) format(number string) string {
+	show := func(s string) string {
+		if s == "" {
+			return "未知"
+		}
+		return html.EscapeString(s)
+	}
+	mark := func(ok bool) string {
+		if ok {
+			return "✓"
+		}
+		return "×"
+	}
+	kind := binFunding[strings.ToLower(p.Type)]
+	if kind == "" {
+		kind = p.Type
+	}
+	country := strings.ReplaceAll(p.Country, " (Province of China)", "")
+	if strings.Contains(strings.ToLower(country), "taiwan") {
+		country = "台湾"
+	}
+	currency := binCurrency[strings.ToUpper(p.Currency)]
+	if currency == "" {
+		currency = p.Currency
+	}
+	alpha := p.Alpha2
+	if alpha == "" {
+		alpha = "-"
+	}
+	lines := []string{"💳 卡头检测",
+		fmt.Sprintf("🔢卡头：%s 🔳品牌：%s", number, show(binTitle(p.Scheme))),
+		fmt.Sprintf("🔖类型：%s 💹等级：%s", show(kind), show(binTitle(binLevels.FindString(p.Brand)))),
+		fmt.Sprintf("🗺国家：%s %s（%s） 💸货币：%s", html.EscapeString(p.Emoji), show(country), html.EscapeString(alpha), show(currency)),
+		"🏦银行：" + show(p.BankName),
+		fmt.Sprintf("💰预付卡：%s 🧾商业卡：%s", mark(p.Prepaid), mark(binCommercial.MatchString(p.Brand))),
+	}
+	if p.BankURL != "" {
+		lines = append(lines, "发卡行网址："+show(p.BankURL))
+	}
+	if p.BankPhone != "" {
+		lines = append(lines, "发卡行电话："+show(p.BankPhone))
+	}
+	return strings.Join(lines, "\n")
+}

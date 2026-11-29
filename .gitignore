@@ -1,8 +1,7 @@
 .env
 .env.*
 /compose.override.yaml
-__pycache__/
-*.pyc
+/tgbot
 *.sqlite3*
 /data/
 .runtime.env

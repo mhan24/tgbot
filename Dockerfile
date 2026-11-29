@@ -1,12 +1,19 @@
-FROM python:3.14-slim-trixie
+FROM golang:1.27.3-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-WORKDIR /app
-COPY *.py ./
-COPY scripts/ ./scripts/
-RUN chmod 0555 /app /app/scripts && chmod 0444 /app/*.py /app/scripts/*
+COPY *.go verify_page.html ./
+COPY scripts/command_descriptions.json ./scripts/
+RUN --network=none --mount=type=cache,target=/root/.cache/go-build \
+    go test -trimpath -tags 'netgo osusergo sqlite_omit_load_extension' ./...
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -tags 'netgo osusergo sqlite_omit_load_extension' \
+    -ldflags '-s -w -linkmode external -extldflags -static' -o /out/tgbot .
 
+FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/tgbot /tgbot
 USER 10001:10001
 EXPOSE 8787
-ENTRYPOINT ["sh", "-c", "umask 077 && exec python /app/bot.py \"$@\"", "tgbot"]
+ENTRYPOINT ["/tgbot"]

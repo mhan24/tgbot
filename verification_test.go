@@ -1,0 +1,290 @@
+package main
+
+import (
+	"database/sql"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+type verificationTelegram struct {
+	requests                        map[string][]M
+	errors                          map[string]error
+	groupStatus, channelStatus, bio string
+}
+
+func (v *verificationTelegram) Call(method string, p M) (any, error) {
+	v.requests[method] = append(v.requests[method], p)
+	if err := v.errors[method]; err != nil {
+		return nil, err
+	}
+	switch method {
+	case "getChatMember":
+		if num(p["chat_id"]) == -1002 {
+			return M{"status": v.channelStatus, "is_member": v.channelStatus == "restricted"}, nil
+		}
+		return M{"status": v.groupStatus}, nil
+	case "getChat":
+		return M{"bio": v.bio, "permissions": M{"can_send_messages": true}}, nil
+	case "sendMessage":
+		return M{"message_id": len(v.requests[method])}, nil
+	default:
+		return true, nil
+	}
+}
+func (v *verificationTelegram) Download(string) ([]byte, error) { return nil, nil }
+
+type verifyFixture struct {
+	t   *testing.T
+	db  *sql.DB
+	v   *Verification
+	api *verificationTelegram
+}
+
+func makeVerificationFixture(t *testing.T) *verifyFixture {
+	t.Helper()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "test.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	api := &verificationTelegram{requests: map[string][]M{}, errors: map[string]error{}, groupStatus: "member", channelStatus: "member"}
+	b, err := newBot(db, verificationTestConfig(), api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.username = "bot"
+	b.botID = 1234
+	return &verifyFixture{t, db, b.verification, api}
+}
+func (f *verifyFixture) admit(uid int64, kind, bio string) *verificationRow {
+	f.t.Helper()
+	chat := uid
+	if kind == "member" {
+		chat = f.v.b.group
+	}
+	if err := f.v.Admit(M{"id": uid, "first_name": "A"}, kind, chat, nil, bio); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.row(uid)
+}
+func (f *verifyFixture) row(uid int64) *verificationRow {
+	f.t.Helper()
+	r, err := f.v.row(uid)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r
+}
+func (f *verifyFixture) exec(q string, args ...any) {
+	f.t.Helper()
+	if _, err := f.db.Exec(q, args...); err != nil {
+		f.t.Fatal(err)
+	}
+}
+func (f *verifyFixture) tick() {
+	f.t.Helper()
+	if err := f.v.Tick(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+func (f *verifyFixture) complete(r *verificationRow, want int) {
+	f.t.Helper()
+	status, msg := f.v.Complete(r.uid, r.nonce)
+	if status != want {
+		f.t.Fatalf("got %d; want %d: %s", status, want, msg)
+	}
+}
+
+func TestAdmissionRequestLifetime(t *testing.T) {
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "request", "")
+	if r == nil || r.card != 1 || !r.sent || r.kind != "request" || !regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(r.nonce) {
+		t.Fatal("failed to deliver request challenge")
+	}
+	card := f.api.requests["sendMessage"][0]
+	buttons := obj(card["reply_markup"])["inline_keyboard"].([][]M)
+	if len(buttons) != 2 || buttons[0][0]["url"] != "https://t.me/channel" || str(obj(buttons[1][0]["web_app"])["url"]) != "https://verify.example/join?challenge="+r.nonce {
+		t.Fatal("invalid private verification card")
+	}
+	f.admit(2, "request", "")
+	if len(f.api.requests["sendMessage"]) != 1 {
+		t.Fatal("duplicate admission card")
+	}
+	// Re-initialization uses the existing database, including the link already sent to Telegram.
+	restarted, err := newVerification(f.v.b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.v = restarted
+	if status, _ := f.v.Complete(3, r.nonce); status != 410 {
+		t.Fatal("wrong user authorized")
+	}
+	f.api.channelStatus = "left"
+	f.complete(r, 403)
+	f.api.channelStatus = "restricted"
+	f.complete(r, 200)
+	f.complete(r, 200)
+	if len(f.api.requests["approveChatJoinRequest"]) != 1 || !f.row(2).approved {
+		t.Fatal("not approved exactly once")
+	}
+	var n int
+	if err := f.db.QueryRow("SELECT count(*) FROM audit WHERE action='verified'").Scan(&n); err != nil || n != 1 {
+		t.Fatal("replayed audit", err, n)
+	}
+	f.admit(2, "member", "")
+	if len(f.api.requests["restrictChatMember"]) != 0 {
+		t.Fatal("rechallenged approved member")
+	}
+}
+
+func TestDirectMemberVerificationAndDeparture(t *testing.T) {
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "member", "")
+	if len(f.api.requests["restrictChatMember"]) != 1 {
+		t.Fatal("direct join was not restricted")
+	}
+	card := f.api.requests["sendMessage"][0]
+	buttons := obj(card["reply_markup"])["inline_keyboard"].([][]M)
+	if buttons[1][0]["url"] != "https://t.me/bot?start=verify_"+r.nonce {
+		t.Fatal("expected private Telegram link")
+	}
+	for _, uid := range []int64{99, 2} {
+		ok, err := f.v.OpenPrivate(uid, uid, "verify_"+r.nonce)
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+	}
+	cards := f.api.requests["sendMessage"]
+	if len(cards) != 3 || cards[1]["reply_markup"] != nil || cards[2]["reply_markup"] == nil {
+		t.Fatal("not bound to Telegram sender")
+	}
+	f.complete(r, 200)
+	if !f.row(2).restored || len(f.api.requests["restrictChatMember"]) != 2 {
+		t.Fatal("failed to restore permissions")
+	}
+	f.admit(4, "member", "")
+	if err := f.v.Forget(4); err != nil || f.row(4) != nil {
+		t.Fatal("retained departed user's challenge", err)
+	}
+	edits := f.api.requests["editMessageText"]
+	if edits[len(edits)-1]["text"] != concludedText["cancelled"] {
+		t.Fatal("card was not retired")
+	}
+	if err := f.v.Forget(2); err != nil || f.row(2) == nil {
+		t.Fatal("lost a passed verification", err)
+	}
+}
+
+func TestAdmissionProfileRules(t *testing.T) {
+	f := makeVerificationFixture(t)
+	for i, link := range []string{"https://t.me/sooo", "https://t.me/example?start=a_123", "https://example.com/t.me/sooo?start=a_123", "https://t.me/sooo?start=a_123abc", "https://evil.t.me/sooo?start=a_123"} {
+		if f.admit(int64(10+i), "request", link) == nil {
+			t.Fatalf("false positive for %q", link)
+		}
+	}
+	old := f.admit(2, "request", "")
+	if f.admit(2, "request", "https://t.me/sooo?start=a_123") != nil {
+		t.Fatal("advertised request retained")
+	}
+	f.complete(old, 410)
+	if len(f.api.requests["declineChatJoinRequest"]) != 1 {
+		t.Fatal("did not decline advertisement")
+	}
+	f.api.bio = "看这里：t.me/Sooo?start=a_123"
+	if f.admit(5, "member", "") != nil || len(f.api.requests["banChatMember"]) != 1 || len(f.api.requests["unbanChatMember"]) != 1 {
+		t.Fatal("did not remove direct advertiser")
+	}
+	f.exec("INSERT INTO ad_whitelist VALUES(5,'A',1,0)")
+	if f.admit(5, "member", "") == nil {
+		t.Fatal("ignored whitelist")
+	}
+}
+
+func TestAdmissionDeliveryTimeoutAndRetry(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.api.errors["sendMessage"] = &APIError{Code: 500}
+	r := f.admit(2, "request", "")
+	if r.sent || r.sendAttempts != 1 || r.retryAt == 0 {
+		t.Fatal("delivery retry missing")
+	}
+	delete(f.api.errors, "sendMessage")
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if !f.row(2).sent {
+		t.Fatal("delivery did not recover")
+	}
+	f.api.errors["declineChatJoinRequest"] = &APIError{Code: 403, Description: "not enough rights"}
+	f.exec("UPDATE verification SET expires=0")
+	f.tick()
+	if f.row(2).finishAttempts != 1 {
+		t.Fatal("conclusion retry missing")
+	}
+	f.complete(r, 410)
+	delete(f.api.errors, "declineChatJoinRequest")
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if f.row(2) != nil {
+		t.Fatal("did not clean expired challenge")
+	}
+	f.api.errors["restrictChatMember"] = &APIError{Code: 403}
+	if f.admit(3, "member", "") != nil || len(f.api.requests["banChatMember"]) != 1 {
+		t.Fatal("unrestricted direct join remained after mute failure")
+	}
+}
+
+func TestAdmissionPermissionFailures(t *testing.T) {
+	for _, kind := range []string{"member", "request"} {
+		t.Run(kind, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			r := f.admit(2, kind, "")
+			method, action := "approveChatJoinRequest", "verification_approve_gaveup"
+			if kind == "member" {
+				method, action = "restrictChatMember", "verification_restore_gaveup"
+			}
+			f.api.errors[method] = &APIError{Code: 500}
+			f.complete(r, 200)
+			for i := 0; i < permissionAttempts+1; i++ {
+				f.exec("UPDATE verification SET retry_at=0")
+				f.tick()
+			}
+			r = f.row(2)
+			if r == nil || r.state != "passed" || r.approved || r.restored || r.approveAttempts+r.restoreAttempts != permissionAttempts {
+				t.Fatal("permission retry limit")
+			}
+			var n int
+			if err := f.db.QueryRow("SELECT count(*) FROM audit WHERE action=?", action).Scan(&n); err != nil || n != 1 {
+				t.Fatal("missing audit", err)
+			}
+			if kind == "member" {
+				cards := f.api.requests["sendMessage"]
+				if !strings.Contains(str(cards[len(cards)-1]["text"]), "手动解除限制") {
+					t.Fatal("missing admin notice")
+				}
+			}
+		})
+	}
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "request", "")
+	f.api.errors["approveChatJoinRequest"] = &APIError{Code: 400, Description: "HIDE_REQUESTER_MISSING"}
+	f.complete(r, 410)
+	if f.row(2) != nil {
+		t.Fatal("expired application retained")
+	}
+	r = f.admit(2, "request", "")
+	f.api.errors["approveChatJoinRequest"] = &APIError{Code: 400, Description: "USER_ALREADY_PARTICIPANT"}
+	f.complete(r, 200)
+	if !f.row(2).approved {
+		t.Fatal("already approved member still pending")
+	}
+}
+
+func TestAdmissionSchemaChecked(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.exec("ALTER TABLE verification ADD COLUMN outdated TEXT")
+	if _, err := newVerification(f.v.b); err == nil {
+		t.Fatal("accepted incompatible verification schema")
+	}
+}
