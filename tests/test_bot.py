@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -72,6 +73,17 @@ class CoreTests(unittest.TestCase):
         self.assertIn('入群申请', self.api.texts()[-1])
         self.bot.handle(self.message(2, '/unknown', chat=2, chat_type='private'))
         self.assertIn('/help', self.api.texts()[-1])
+
+    def test_turnstile_worker_hands_completion_to_bot_thread(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(self.bot.submit_turnstile, 2, 'example')
+            # 等待请求进入队列，使测试不依赖线程调度顺序。
+            job = self.bot._turnstile_jobs.get(timeout=2)
+            self.bot._turnstile_jobs.put_nowait(job)
+            with patch.object(self.bot.verification, 'complete_turnstile', return_value=(200, '通过')) as finish:
+                self.bot.drain_turnstile()
+            finish.assert_called_once_with(2, 'example')
+            self.assertEqual(response.result(timeout=2), (200, '通过'))
 
     def test_private_replies_only_to_unknown_commands(self):
         self.bot.handle(self.message(1, '你好', chat=2, chat_type='private'))
