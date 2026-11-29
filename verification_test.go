@@ -20,6 +20,8 @@ func (v *verificationTelegram) Call(method string, p M) (any, error) {
 		return nil, err
 	}
 	switch method {
+	case "getUserProfilePhotos":
+		return M{"total_count": 1, "photos": []any{[]any{M{"file_id": "avatar"}}}}, nil
 	case "getChatMember":
 		if num(p["chat_id"]) == -1002 {
 			return M{"status": v.channelStatus, "is_member": v.channelStatus == "restricted"}, nil

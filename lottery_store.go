@@ -137,6 +137,10 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 		if err = drawLotteryWinners(tx, &r); err != nil {
 			return lotteryRecord{}, err
 		}
+		// The saved winners are final. Only an unfinished draw needs lookup progress.
+		if _, err = tx.Exec("DELETE FROM lottery_avatar_checks WHERE lottery=?; DELETE FROM lottery_avatar_retries WHERE lottery=?", r.ID, r.ID); err != nil {
+			return lotteryRecord{}, err
+		}
 	}
 	if changed == 1 && r.State == "cancelled" && r.Options.PointCost > 0 {
 		_, err = tx.Exec(`UPDATE lottery_accounts AS a SET balance=a.balance+?*(
@@ -151,14 +155,7 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 }
 
 func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
-	seats := min(r.Count, r.Slots)
-	var tickets []int64
-	var err error
-	if r.Options.PointCost > 0 {
-		tickets, err = weightedLotteryTickets(tx, *r, seats)
-	} else {
-		tickets, err = uniformLotteryTickets(r.Count, seats)
-	}
+	tickets, err := eligibleLotteryTickets(tx, *r)
 	if err != nil {
 		return err
 	}
@@ -189,9 +186,10 @@ func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
 	return err
 }
 
-func (s *lotteryStore) Due(chat, now int64) ([]int64, error) {
+func (s *lotteryStore) Due(chat, now, after int64) ([]int64, error) {
 	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND state='open' AND awaiting=0
-		AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target)) ORDER BY id`, chat, now)
+		AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target))
+		ORDER BY id<=?,id`, chat, now, after)
 }
 
 func (s *lotteryStore) Dirty(chat int64) ([]int64, error) {

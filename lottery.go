@@ -90,9 +90,12 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	}
 	now := time.Now().Unix()
 	if command == "/cancel" || lotteryDue(r, now) {
-		r, err = b.lotteries.Finish(b.group, r.ID, command == "/cancel", now)
+		r, err = b.finishLottery(r, command == "/cancel", now)
 		if err != nil {
 			return err
+		}
+		if lotteryDue(r, now) {
+			return b.lotteryReply(chat, lotteryAvatarChecking)
 		}
 	}
 	if command == "/winlist" {
@@ -137,6 +140,16 @@ func (b *Bot) createLottery(msg M, chat int64, args []string) error {
 
 func lotteryDue(r lotteryRecord, now int64) bool {
 	return !r.Awaiting && r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target || r.Options.CommentTarget > 0 && r.Comments >= r.Options.CommentTarget)
+}
+
+func (b *Bot) finishLottery(r lotteryRecord, cancel bool, now int64) (lotteryRecord, error) {
+	if lotteryDue(r, now) {
+		ready, err := b.checkLotteryAvatars(r, now)
+		if err != nil || !ready {
+			return r, err
+		}
+	}
+	return b.lotteries.Finish(r.Chat, r.ID, cancel, now)
 }
 
 func (b *Bot) lotteryReceipt(q M, text string) error {
@@ -303,20 +316,30 @@ func (b *Bot) publishLottery(r lotteryRecord) (err error) {
 
 func (b *Bot) lotteryTick() error {
 	now := time.Now().Unix()
-	ids, err := b.lotteries.Due(b.group, now)
+	ids, err := b.lotteries.Due(b.group, now, b.lastLotteryChecked)
 	if err != nil {
 		return err
 	}
+	var firstErr error
+	// Resume at the next draw if checking profiles consumes this tick's budget.
+	checkUntil := time.Now().Add(3 * time.Second)
 	for _, id := range ids {
-		if _, err := b.lotteries.Finish(b.group, id, false, now); err != nil {
-			return err
+		b.lastLotteryChecked = id
+		r, err := b.lotteries.Get(b.group, id)
+		if err == nil {
+			_, err = b.finishLottery(r, false, now)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if time.Now().After(checkUntil) {
+			break
 		}
 	}
 	ids, err = b.lotteries.Dirty(b.group)
 	if err != nil {
 		return err
 	}
-	var firstErr error
 	for _, id := range ids {
 		r, err := b.lotteries.Get(b.group, id)
 		if err != nil {

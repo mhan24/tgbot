@@ -239,3 +239,42 @@ func TestLotteryRetryAfterResultCardDisappears(t *testing.T) {
 		t.Fatal("finished replacement card was published again")
 	}
 }
+
+func TestLotteryAvatarRuleOnExistingRegistrations(t *testing.T) {
+	for _, command := range []string{"maintenance", "/winlist", "/cancel"} {
+		t.Run(command, func(t *testing.T) {
+			f := newLotteryChatTest(t)
+			card := f.create(1, "3人")
+			f.click(card, 11, f.b.group, card.msg)
+			f.click(card, 12, f.b.group, card.msg)
+			f.start() // The first two entries were already registered before startup.
+			checks := 0
+			f.b.api = avatarTestTelegram{Telegram: f.api, photo: func(uid int64) (any, error) {
+				checks++
+				if uid == 12 {
+					return M{"total_count": 1, "photos": [][]M{{{"file_id": "visible-at-draw"}}}}, nil
+				}
+				return M{"total_count": 0, "photos": [][]M{}}, nil
+			}}
+			f.tick()
+			f.click(card, 13, f.b.group, card.msg)
+			if checks != 0 {
+				t.Fatal("checked photos before settlement")
+			}
+			if command == "maintenance" {
+				f.tick()
+			} else {
+				f.command(1, 1, command+" "+card.id)
+			}
+			r, err := f.b.lotteries.Latest(f.b.group)
+			if err != nil || r.State != "drawn" || r.Count != 3 || len(r.Winners) != 1 || r.Winners[0].UID != 12 || checks != 3 {
+				t.Fatalf("result %+v, err %v, photo checks %d", r, err, checks)
+			}
+			f.command(1, 1, "/winlist "+card.id)
+			f.tick()
+			if checks != 3 {
+				t.Fatal("a published result was checked again")
+			}
+		})
+	}
+}

@@ -178,6 +178,9 @@ func TestLotteryWizard(t *testing.T) {
 			if !strings.Contains(str(preview["text"]), "礼盒 &lt;双人份&gt;") {
 				t.Fatalf("preview did not show the escaped prize: %v", preview["text"])
 			}
+			if !strings.Contains(str(preview["text"]), "头像对机器人可见") {
+				t.Fatal("missing avatar eligibility in preview")
+			}
 			publish := wizardButton(preview, "发布")
 			if publish == "" {
 				t.Fatal("missing publish button at preview")

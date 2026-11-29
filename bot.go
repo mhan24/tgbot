@@ -27,6 +27,7 @@ type Bot struct {
 	exchange                                       *Exchange
 	bin                                            *BinLookup
 	lotteries                                      *lotteryStore
+	lastLotteryChecked                             int64
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
 	permissions                                    M

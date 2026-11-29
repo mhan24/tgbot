@@ -48,30 +48,49 @@ func TestLotteryCreationArguments(t *testing.T) {
 }
 
 func TestLotteryCardDisplaysStatusAndButtons(t *testing.T) {
-	r := lotteryRecord{ID: 8, Prize: "<VIP> & 礼盒", Slots: 2, Deadline: time.Date(2026, 1, 1, 18, 30, 5, 0, time.UTC).Unix(), Count: 0, State: "open"}
+	year := time.Now().UTC().Year() + 1
+	r := lotteryRecord{ID: 8, Prize: "<VIP> & 礼盒", Slots: 2, Deadline: time.Date(year, 1, 1, 18, 30, 5, 0, time.UTC).Unix(), Count: 0, State: "open"}
 	text := lotteryText(r)
-	for _, want := range []string{"&lt;VIP&gt; &amp; 礼盒", "#8", "中奖名额：2", "报名人数：0", "2026-01-02 02:30:05", "北京时间", "报名中"} {
+	for _, want := range []string{"&lt;VIP&gt; &amp; 礼盒", "#8", "中奖名额：2", "报名人数：0", strconv.Itoa(year) + "-01-02 02:30:05", "北京时间", "报名中", "头像对机器人可见"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in %q", want, text)
 		}
 	}
-	encoded, _ := json.Marshal(lotteryKeyboard(r))
+	b := &Bot{}
+	encoded, _ := json.Marshal(b.lotteryMarkup(r))
 	if !strings.Contains(string(encoded), `"callback_data":"lottery:join:8"`) {
+		t.Fatal(string(encoded))
+	}
+	r.Deadline = 1
+	r.Options.PointCost = 10
+	if s := lotteryText(r); !strings.Contains(s, "报名已截止") || strings.Contains(s, "报名中") {
+		t.Fatal(s)
+	}
+	encoded, _ = json.Marshal(b.lotteryMarkup(r))
+	if string(encoded) != `{"inline_keyboard":[]}` {
 		t.Fatal(string(encoded))
 	}
 	r.Deadline, r.Target, r.State = 0, 20, "drawn"
 	if s := lotteryText(r); !strings.Contains(s, "无人报名") || !strings.Contains(s, "报满 20 人") {
 		t.Fatal(s)
 	}
+	r.Count = 2
+	if s := lotteryText(r); !strings.Contains(s, "头像") || !strings.Contains(s, "无人中奖") || strings.Contains(s, "无人报名") {
+		t.Fatal(s)
+	}
 	r.Count, r.Winners = 2, []lotteryWinner{{UID: 12, Name: "甲 <✨>"}, {UID: 13}}
 	if s := lotteryText(r); !strings.Contains(s, `href="tg://user?id=12">甲 &lt;✨&gt;</a>`) || !strings.Contains(s, `href="tg://user?id=13">13</a>`) {
+		t.Fatal(s)
+	}
+	r.Winners = r.Winners[:1]
+	if s := lotteryText(r); !strings.Contains(s, "剩余 1 份未抽出") {
 		t.Fatal(s)
 	}
 	r.State = "cancelled"
 	if s := lotteryText(r); !strings.Contains(s, "已取消") || strings.Contains(s, "中奖名单") {
 		t.Fatal(s)
 	}
-	encoded, _ = json.Marshal(lotteryKeyboard(r))
+	encoded, _ = json.Marshal(b.lotteryMarkup(r))
 	if string(encoded) != `{"inline_keyboard":[]}` {
 		t.Fatal(string(encoded))
 	}

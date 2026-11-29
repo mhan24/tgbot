@@ -96,6 +96,7 @@ func TestLotteryPrizeSnapshot(t *testing.T) {
 	if _, err := s.db.Exec("UPDATE lottery_entry_weights SET boosts=? WHERE lottery=?", int64(math.MaxInt64), draw.ID); err != nil {
 		t.Fatal(err)
 	}
+	markTestEntrantsWithPhotos(t, s, draw.ID)
 	if _, err := s.Finish(chat, draw.ID, false, 100); err == nil {
 		t.Fatal("attempted to allocate a corrupt weight with no matching payments")
 	}
