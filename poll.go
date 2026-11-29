@@ -57,6 +57,7 @@ func (b *Bot) maintenance() {
 		run    func() error
 	}{
 		{"verification", time.Second, b.verification.Tick}, {"ads", time.Second, b.ads.Drain},
+		{"lottery", 5 * time.Second, b.lotteryTick},
 		{"processed", 10 * time.Minute, func() error {
 			_, err := b.db.Exec("DELETE FROM processed WHERE id <= (SELECT max(id)-5000 FROM processed)")
 			return err
@@ -150,7 +151,7 @@ func (b *Bot) poll(ctx context.Context) error {
 			b.maintenance()
 		case <-next.C:
 			go func(from int64) {
-				params := M{"offset": from, "timeout": 20, "allowed_updates": []string{"message", "edited_message", "chat_member", "chat_join_request"}}
+				params := M{"offset": from, "timeout": 20, "allowed_updates": []string{"message", "edited_message", "chat_member", "chat_join_request", "callback_query"}}
 				var r any
 				var err error
 				if client, ok := b.api.(interface {

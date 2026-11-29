@@ -91,7 +91,7 @@ func syncCommandMenus(api Telegram, group int64, sleep func(time.Duration)) (int
 				return checked, updated, errors.New("invalid command list")
 			}
 			checked++
-			if len(old) == 0 {
+			if len(old) == 0 && (scope["type"] != "default" || lang != "") {
 				continue
 			}
 			next := make([]any, 0, len(order))

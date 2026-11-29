@@ -1,0 +1,245 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (b *Bot) lotteryReply(chat int64, text string) error {
+	_, err := b.send(chat, text)
+	return err
+}
+
+func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
+	user := obj(msg["from"])
+	uid := num(user["id"])
+	chat := num(obj(msg["chat"])["id"])
+	private := obj(msg["chat"])["type"] == "private"
+	if uid <= 0 || flag(user["is_bot"]) || (private && uid != chat) || (!private && chat != b.group) {
+		return nil
+	}
+	if command != "/winlist" || private {
+		member, err := b.member(b.group, uid)
+		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.Permanent() {
+				return b.lotteryReply(chat, "无法确认你的群成员身份，请在目标群中使用此命令。")
+			}
+			return err
+		}
+		if command != "/winlist" && !isAdmin(member) {
+			return b.lotteryReply(chat, "只有群主或管理员可以发起和取消抽奖。")
+		}
+		if !active(member) {
+			return b.lotteryReply(chat, "请加入本群后再查询抽奖。")
+		}
+		if private && command == "/winlist" {
+			pending, err := b.verification.Pending(uid)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return b.lotteryReply(chat, "请先完成入群验证。")
+			}
+		}
+	}
+	if command == "/create" {
+		return b.createLottery(msg, chat, private, args)
+	}
+
+	var r lotteryRecord
+	var err error
+	switch {
+	case len(args) == 1:
+		id, parseErr := strconv.ParseInt(strings.TrimPrefix(args[0], "#"), 10, 64)
+		if parseErr != nil || id <= 0 {
+			return b.lotteryReply(chat, "请填写抽奖卡片上的数字编号。")
+		}
+		r, err = b.lotteries.Get(b.group, id)
+	case len(args) == 0 && !private && msg["reply_to_message"] != nil:
+		r, err = b.lotteries.ByCard(b.group, num(obj(msg["reply_to_message"])["message_id"]))
+	case len(args) == 0 && command == "/winlist":
+		r, err = b.lotteries.Latest(b.group)
+	default:
+		return b.lotteryReply(chat, "用 /winlist 编号 查询，或用 /cancel 编号 取消。")
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return b.lotteryReply(chat, "没有找到这场抽奖，请核对卡片上的编号。")
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	if command == "/cancel" || lotteryDue(r, now) {
+		r, err = b.lotteries.Finish(b.group, r.ID, command == "/cancel", now)
+		if err != nil {
+			return err
+		}
+	}
+	if command == "/winlist" {
+		return b.lotteryReply(chat, lotteryText(r))
+	}
+	if err := b.publishLottery(r); err != nil {
+		return err
+	}
+	if r.State == "drawn" {
+		return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已开奖，可用 /winlist %d 查看。", r.ID, r.ID))
+	}
+	return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已取消。", r.ID))
+}
+
+func (b *Bot) createLottery(msg M, chat int64, private bool, args []string) error {
+	if len(args) == 0 {
+		_, err := b.send(chat, lotteryUsage, M{
+			"reply_parameters": M{"message_id": num(msg["message_id"]), "allow_sending_without_reply": true},
+			"reply_markup":     M{"force_reply": true, "selective": true, "input_field_placeholder": "30m 2 月卡"},
+		})
+		return err
+	}
+	prize, slots, deadline, target, err := parseLottery(args, time.Now())
+	if err != nil {
+		return b.lotteryReply(chat, err.Error())
+	}
+	r, err := b.lotteries.Create(b.group, chat, num(msg["message_id"]), prize, slots, deadline, target)
+	if err != nil {
+		return err
+	}
+	if r.Card == 0 {
+		if now := time.Now().Unix(); lotteryDue(r, now) {
+			r, err = b.lotteries.Finish(r.Chat, r.ID, false, now)
+			if err != nil {
+				return err
+			}
+		}
+		if err := b.publishLottery(r); err != nil {
+			return err
+		}
+	}
+	if private {
+		return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已发布到群里，可用 /winlist %d 查看。", r.ID, r.ID))
+	}
+	return nil
+}
+
+func lotteryDue(r lotteryRecord, now int64) bool {
+	return r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target)
+}
+
+func (b *Bot) lotteryCallback(q M) error {
+	raw, ok := strings.CutPrefix(str(q["data"]), "lottery:join:")
+	if !ok || str(q["id"]) == "" {
+		return nil
+	}
+	answer := func(text string) error {
+		// The receipt is advisory. A stale callback must never replay an accepted entry.
+		if _, err := b.call("answerCallbackQuery", M{"callback_query_id": q["id"], "text": text}); err != nil {
+			log.Printf("lottery callback receipt: %v", err)
+		}
+		return nil
+	}
+	id, parseErr := strconv.ParseInt(raw, 10, 64)
+	msg, user := obj(q["message"]), obj(q["from"])
+	uid, card := num(user["id"]), num(msg["message_id"])
+	if parseErr != nil || id <= 0 || uid <= 0 || flag(user["is_bot"]) || uid == b.botID || num(obj(msg["chat"])["id"]) != b.group || card <= 0 {
+		return answer("请在本群的原抽奖卡片上报名。")
+	}
+	r, err := b.lotteries.Get(b.group, id)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && r.Card != card {
+		return answer("请在本群的原抽奖卡片上报名。")
+	}
+	if err != nil {
+		return err
+	}
+	if r.State != "open" || lotteryDue(r, time.Now().Unix()) {
+		return answer("报名已结束，可用 /winlist 查看。")
+	}
+	pending, err := b.verification.Pending(uid)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return answer("请先完成入群验证，再回来报名。")
+	}
+	member, err := b.member(b.group, uid)
+	if err != nil {
+		return answer("暂时无法确认群成员身份，请稍后再试。")
+	}
+	if !active(member) {
+		return answer("仅本群成员可以报名。")
+	}
+	name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
+	if name == "" {
+		name = str(user["username"])
+	}
+	result, err := b.lotteries.Join(b.group, id, uid, clipRunes(name, 64), time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	switch result {
+	case "joined":
+		return answer("报名成功！开奖后可在原卡片查看结果。")
+	case "duplicate":
+		return answer("你已经报名了，每人只有一个名额。")
+	default:
+		return answer("报名已结束，可用 /winlist 查看。")
+	}
+}
+
+func (b *Bot) publishLottery(r lotteryRecord) error {
+	text, keyboard := lotteryText(r), lotteryKeyboard(r)
+	var apiErr *APIError
+	if r.Card != 0 {
+		_, err := b.call("editMessageText", M{"chat_id": r.Chat, "message_id": r.Card, "parse_mode": "HTML", "text": text, "reply_markup": keyboard})
+		if err == nil || errors.As(err, &apiErr) && apiErr.Code == 400 && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified") {
+			return b.lotteries.Published(r.Chat, r.ID, r.State, r.Count)
+		}
+		if !errors.As(err, &apiErr) || apiErr.Code != 400 {
+			return err
+		}
+		description := strings.ToLower(apiErr.Description)
+		if !strings.Contains(description, "message to edit not found") && !strings.Contains(description, "message can't be edited") {
+			return err
+		}
+	}
+	card, err := b.send(r.Chat, text, M{"reply_markup": keyboard})
+	if err != nil {
+		return err
+	}
+	if err = b.lotteries.ReplaceCard(r.Chat, r.ID, r.Card, num(card["message_id"])); err != nil {
+		return err
+	}
+	return b.lotteries.Published(r.Chat, r.ID, r.State, r.Count)
+}
+
+func (b *Bot) lotteryTick() error {
+	now := time.Now().Unix()
+	ids, err := b.lotteries.Due(b.group, now)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := b.lotteries.Finish(b.group, id, false, now); err != nil {
+			return err
+		}
+	}
+	ids, err = b.lotteries.Dirty(b.group)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, id := range ids {
+		r, err := b.lotteries.Get(b.group, id)
+		if err != nil {
+			return err
+		}
+		if err = b.publishLottery(r); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}

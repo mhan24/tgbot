@@ -1,0 +1,206 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func testLotteryStore(t *testing.T, path string) *lotteryStore {
+	t.Helper()
+	db, err := openDB(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	store, err := newLotteryStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
+	s := testLotteryStore(t, filepath.Join(t.TempDir(), "lottery.db"))
+	const chat = -99
+	first, err := s.Create(chat, 71, 9, "礼品", 3, 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := s.Create(chat, 71, 9, "changed", 1, 2000, 0)
+	if err != nil || !reflect.DeepEqual(replayed, first) {
+		t.Fatal("replay changed the original draw", replayed, err)
+	}
+	for _, sourceChat := range []int64{chat, 72} {
+		other, err := s.Create(chat, sourceChat, 9, "礼品", 1, 1000, 0)
+		if err != nil || other.ID == first.ID {
+			t.Fatal("different private/group messages collided", err)
+		}
+	}
+	if ids, err := s.Dirty(chat); err != nil || !slices.Contains(ids, first.ID) {
+		t.Fatal("unpublished draw missing from delivery queue", ids, err)
+	}
+	if state, err := s.Join(chat, first.ID, 77, "A", 998); err != nil || state != "closed" {
+		t.Fatal("joined an unpublished card", state, err)
+	}
+	if err := s.SetCard(chat, first.ID, 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCard(chat, first.ID, 201); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("stale publication replaced an existing card", err)
+	}
+	if err := s.ReplaceCard(chat, first.ID, 200, 201); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ByCard(chat, 200); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("old card still bound", err)
+	}
+	if got, err := s.ByCard(chat, 201); err != nil || got.ID != first.ID {
+		t.Fatal("card not found", got, err)
+	}
+	if _, err := s.Get(chat-1, first.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("foreign chat could find draw", err)
+	}
+	for _, test := range []struct {
+		uid  int64
+		time int64
+		want string
+	}{{71, 999, "joined"}, {71, 999, "duplicate"}, {90, 1000, "closed"}} {
+		if state, err := s.Join(chat, first.ID, test.uid, "报名人", test.time); err != nil || state != test.want {
+			t.Fatal(state, err)
+		}
+	}
+	if err := s.Published(chat, first.ID, "open", 0); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := s.Dirty(chat); err != nil || !slices.Contains(ids, first.ID) {
+		t.Fatal("stale count acknowledged a newer signup", ids, err)
+	}
+	if err := s.Published(chat, first.ID, "open", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := s.Dirty(chat); err != nil || slices.Contains(ids, first.ID) {
+		t.Fatal("synchronized signup card still queued", ids, err)
+	}
+	if ids, err := s.Due(chat, 1000); err != nil || len(ids) != 3 {
+		t.Fatal("due draw with or without card not scheduled", ids, err)
+	}
+	finished, err := s.Finish(chat, first.ID, true, 1000)
+	if err != nil || finished.State != "drawn" || !reflect.DeepEqual(finished.Winners, []lotteryWinner{{71, "报名人"}}) {
+		t.Fatal("overdue draw was cancelled or winner missing", finished, err)
+	}
+	if err := s.Published(chat, first.ID, "open", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := s.Dirty(chat); err != nil || !slices.Contains(ids, first.ID) {
+		t.Fatal("stale acknowledgement hid the winner update", ids, err)
+	}
+	if err := s.Published(chat, first.ID, "drawn", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := s.Dirty(chat); err != nil || slices.Contains(ids, first.ID) {
+		t.Fatal("acknowledged draw remains dirty", ids, err)
+	}
+}
+
+func TestLotteryStoreConcurrentJoinAndFinish(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lottery.db")
+	s := testLotteryStore(t, path)
+	const chat = -10
+	r, err := s.Create(chat, chat, 123, "周边", 5, 0, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCard(chat, r.ID, 456); err != nil {
+		t.Fatal(err)
+	}
+	var joined atomic.Int64
+	var workers sync.WaitGroup
+	for uid := int64(1); uid <= 40; uid++ {
+		for range 2 {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				state, err := s.Join(chat, r.ID, uid, "测试", 123)
+				if err != nil {
+					t.Error(err)
+				} else if state == "joined" {
+					joined.Add(1)
+				}
+			}()
+		}
+	}
+	workers.Wait()
+	got, err := s.Get(chat, r.ID)
+	if err != nil || got.Count != 12 || joined.Load() != 12 {
+		t.Fatal("capacity was not enforced", got, joined.Load(), err)
+	}
+	var winners [4][]lotteryWinner
+	for i := range winners {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			// Even an attempted cancellation must settle a full draw.
+			settled, err := s.Finish(chat, r.ID, i%2 == 0, 123)
+			if err != nil || settled.State != "drawn" {
+				t.Error("full draw did not settle", err)
+				return
+			}
+			winners[i] = settled.Winners
+		}()
+	}
+	workers.Wait()
+	seen := map[int64]bool{}
+	for _, w := range winners[0] {
+		if seen[w.UID] || w.Name != "测试" || w.UID < 1 || w.UID > 40 {
+			t.Fatal("invalid winner", w)
+		}
+		seen[w.UID] = true
+	}
+	if len(seen) != 5 {
+		t.Fatal("wrong winner count", seen)
+	}
+	reopened := testLotteryStore(t, path)
+	replay, err := reopened.Finish(chat, r.ID, false, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range winners {
+		if !slices.Equal(result, replay.Winners) {
+			t.Fatal("winner snapshot changed on retry or restart", result, replay.Winners)
+		}
+	}
+}
+
+func TestLotteryStoreCancelAndEmptyDraw(t *testing.T) {
+	s := testLotteryStore(t, filepath.Join(t.TempDir(), "lottery.db"))
+	s.db.SetMaxOpenConns(1)
+	for i, want := range []string{"cancelled", "drawn"} {
+		r, err := s.Create(-1, -1, int64(i+1), "奖品", 2, 1000, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if early, err := s.Finish(-1, r.ID, false, 900); err != nil || early.State != "open" {
+			t.Fatal("draw settled before its advertised deadline", err)
+		}
+		now := int64(900)
+		if i != 0 {
+			now = 1000
+		}
+		r, err = s.Finish(-1, r.ID, i == 0, now)
+		if err != nil || r.State != want || len(r.Winners) != 0 {
+			t.Fatal(r, err)
+		}
+		if state, err := s.Join(-1, r.ID, 23, "测试", 950); err != nil || state != "closed" {
+			t.Fatal(state, err)
+		}
+		if replay, err := s.Finish(-1, r.ID, i != 0, 1000); err != nil || !reflect.DeepEqual(replay, r) {
+			t.Fatal("mutated a terminal draw", replay, err)
+		}
+	}
+}
