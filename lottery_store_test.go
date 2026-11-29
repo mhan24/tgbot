@@ -91,7 +91,7 @@ func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
 		t.Fatal("due draw with or without card not scheduled", ids, err)
 	}
 	finished, err := s.Finish(chat, first.ID, true, 1000)
-	if err != nil || finished.State != "drawn" || !reflect.DeepEqual(finished.Winners, []lotteryWinner{{71, "报名人"}}) {
+	if err != nil || finished.State != "drawn" || !reflect.DeepEqual(finished.Winners, []lotteryWinner{{UID: 71, Name: "报名人"}}) {
 		t.Fatal("overdue draw was cancelled or winner missing", finished, err)
 	}
 	if err := s.Published(chat, first.ID, "open", 1); err != nil {
@@ -225,7 +225,7 @@ func TestLotteryStoreAddsKeywordToExistingDatabase(t *testing.T) {
 	if got, err := s.Get(-1, draw.ID); err != nil || !reflect.DeepEqual(got, draw) {
 		t.Fatal("existing button draw changed", got, err)
 	}
-	if got, err := s.Draft(10, 10); err != nil || got != d {
+	if got, err := s.Draft(10, 10); err != nil || !reflect.DeepEqual(got, d) {
 		t.Fatal("existing draft changed", got, err)
 	}
 	if err := s.SetCard(-1, draw.ID, 30); err != nil {

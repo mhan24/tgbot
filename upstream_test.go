@@ -269,7 +269,7 @@ func TestCommandSyncScopeInheritanceOrderAndRetry(t *testing.T) {
 	for _, m := range a.menu {
 		commands = append(commands, str(obj(m)["command"]))
 	}
-	want := []string{"help", "start", "rate", "bin", "whitelist", "clearwarn", "create", "winlist", "cancel"}
+	want := []string{"help", "start", "rate", "bin", "whitelist", "clearwarn", "create", "points", "winlist", "cancel"}
 	if !reflect.DeepEqual(commands, want) {
 		t.Fatalf("commands %v", commands)
 	}

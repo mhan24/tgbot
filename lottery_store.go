@@ -1,16 +1,15 @@
 package main
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"math/big"
 )
 
 type lotteryWinner struct {
-	UID  int64
-	Name string
+	UID   int64
+	Name  string
+	Prize string `json:",omitempty"`
 }
 
 type lotteryRecord struct {
@@ -19,105 +18,34 @@ type lotteryRecord struct {
 	Slots, Count                       int
 	Prize, State, Keyword              string
 	Winners                            []lotteryWinner
+	Options                            lotteryOptions
+	Comments                           int
+	Awaiting                           bool
 }
 
 type lotteryStore struct{ db *sql.DB }
 
-func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	_, err = tx.Exec(`
-CREATE TABLE IF NOT EXISTS lotteries (
-	id INTEGER PRIMARY KEY,
-	chat INTEGER NOT NULL,
-	source_chat INTEGER NOT NULL,
-	source INTEGER NOT NULL CHECK (source > 0),
-	card INTEGER NOT NULL DEFAULT 0,
-	prize TEXT NOT NULL,
-	keyword TEXT NOT NULL DEFAULT '',
-	slots INTEGER NOT NULL CHECK (slots > 0),
-	deadline INTEGER NOT NULL,
-	target INTEGER NOT NULL,
-	entrants INTEGER NOT NULL DEFAULT 0,
-	state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'drawn', 'cancelled')),
-	winners TEXT NOT NULL DEFAULT '[]',
-	shown_state TEXT NOT NULL DEFAULT 'open',
-	shown_count INTEGER NOT NULL DEFAULT 0,
-	UNIQUE (chat, source_chat, source),
-	CHECK ((deadline > 0 AND target = 0) OR (deadline = 0 AND target >= slots))
-);
-CREATE UNIQUE INDEX IF NOT EXISTS lottery_card ON lotteries(chat, card) WHERE card > 0;
-CREATE INDEX IF NOT EXISTS lottery_open ON lotteries(chat, deadline) WHERE state = 'open';
-CREATE INDEX IF NOT EXISTS lottery_dirty ON lotteries(chat, id)
-	WHERE card = 0 OR shown_state != state OR shown_count != entrants;
-CREATE TABLE IF NOT EXISTS lottery_entries (
-	lottery INTEGER NOT NULL REFERENCES lotteries(id),
-	uid INTEGER NOT NULL CHECK (uid > 0),
-	name TEXT NOT NULL,
-	ticket INTEGER NOT NULL,
-	PRIMARY KEY (lottery, uid),
-	UNIQUE (lottery, ticket)
-);
-CREATE TRIGGER IF NOT EXISTS lottery_count_entry AFTER INSERT ON lottery_entries
-BEGIN
-	UPDATE lotteries SET entrants = entrants + 1 WHERE id = NEW.lottery;
-END;
-CREATE TABLE IF NOT EXISTS lottery_drafts (
-	chat INTEGER NOT NULL,
-	owner INTEGER NOT NULL CHECK (owner > 0),
-	source INTEGER NOT NULL CHECK (source > 0),
-	prompt INTEGER NOT NULL DEFAULT 0,
-	step TEXT NOT NULL DEFAULT 'prize',
-	prize TEXT NOT NULL DEFAULT '',
-	keyword TEXT NOT NULL DEFAULT '',
-	slots INTEGER NOT NULL DEFAULT 0,
-	mode TEXT NOT NULL DEFAULT '',
-	draw_when TEXT NOT NULL DEFAULT '',
-	updated INTEGER NOT NULL DEFAULT (unixepoch()),
-	PRIMARY KEY (chat, owner)
-);`)
-	if err != nil {
-		return nil, err
-	}
-	for _, table := range []string{"lotteries", "lottery_drafts"} {
-		var hasKeyword bool
-		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='keyword')", table).Scan(&hasKeyword); err != nil {
-			return nil, err
-		}
-		if !hasKeyword {
-			if _, err = tx.Exec("ALTER TABLE " + table + " ADD COLUMN keyword TEXT NOT NULL DEFAULT ''"); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if _, err = tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS lottery_open_keyword ON lotteries(chat,keyword)
-		WHERE state='open' AND keyword!=''`); err != nil {
-		return nil, err
-	}
-	return &lotteryStore{db}, tx.Commit()
-}
-
-const lotterySelect = `SELECT id, chat, source_chat, source, card, prize, slots, deadline, target, entrants, state, winners, keyword FROM lotteries `
+const lotterySelect = `SELECT id, chat, source_chat, source, card, prize, slots, deadline, target, entrants, state, winners, keyword, options, comments, awaiting FROM lotteries `
 const lotteryBySource = lotterySelect + "WHERE chat=? AND source_chat=? AND source=?"
-const lotteryInsert = `INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target,keyword)
-	VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING
+const lotteryInsert = `INSERT INTO lotteries(chat,source_chat,source,prize,slots,deadline,target,keyword,options,comment_target)
+	VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,source_chat,source) DO NOTHING
 	ON CONFLICT(chat,keyword) WHERE state='open' AND keyword!='' DO NOTHING`
 
 func scanLottery(row *sql.Row) (lotteryRecord, error) {
 	var r lotteryRecord
-	var winners string
-	err := row.Scan(&r.ID, &r.Chat, &r.SourceChat, &r.Source, &r.Card, &r.Prize, &r.Slots, &r.Deadline, &r.Target, &r.Count, &r.State, &winners, &r.Keyword)
+	var winners, options string
+	err := row.Scan(&r.ID, &r.Chat, &r.SourceChat, &r.Source, &r.Card, &r.Prize, &r.Slots, &r.Deadline, &r.Target, &r.Count, &r.State, &winners, &r.Keyword, &options, &r.Comments, &r.Awaiting)
 	if err == nil {
 		err = json.Unmarshal([]byte(winners), &r.Winners)
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(options), &r.Options)
 	}
 	return r, err
 }
 
 func (s *lotteryStore) Create(chat, sourceChat, source int64, prize string, slots int, deadline, target int64) (lotteryRecord, error) {
-	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target, "")
+	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target, "", "{}", 0)
 	if err != nil {
 		return lotteryRecord{}, err
 	}
@@ -137,7 +65,7 @@ func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lotteryRecord, error) {
-	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND state='open' AND card>0
+	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND state='open' AND card>0 AND awaiting=0 AND (comment_target=0 OR comments<comment_target)
 		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)`, chat, keyword, now))
 }
 
@@ -158,7 +86,7 @@ func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard int64) error {
 // assignment and the count trigger run in the same SQLite write statement.
 func (s *lotteryStore) Join(chat, id, uid int64, name string, now int64) (string, error) {
 	result, err := s.db.Exec(`INSERT INTO lottery_entries(lottery,uid,name,ticket)
-		SELECT id,?,?,entrants+1 FROM lotteries WHERE chat=? AND id=? AND state='open' AND card>0
+		SELECT id,?,?,entrants+1 FROM lotteries WHERE chat=? AND id=? AND state='open' AND card>0 AND awaiting=0 AND (comment_target=0 OR comments<comment_target)
 		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)
 		ON CONFLICT(lottery,uid) DO NOTHING`, uid, name, chat, id, now)
 	if err != nil {
@@ -173,7 +101,7 @@ func (s *lotteryStore) Join(chat, id, uid int64, name string, now int64) (string
 	}
 	var duplicate bool
 	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery
-		WHERE l.chat=? AND l.id=? AND e.uid=? AND l.state='open' AND l.card>0
+		WHERE l.chat=? AND l.id=? AND e.uid=? AND l.state='open' AND l.card>0 AND l.awaiting=0 AND (l.comment_target=0 OR l.comments<l.comment_target)
 		AND (l.deadline=0 OR l.deadline>?) AND (l.target=0 OR l.entrants<l.target))`, chat, id, uid, now).Scan(&duplicate)
 	if duplicate {
 		return "duplicate", nil
@@ -190,9 +118,9 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`UPDATE lotteries SET state=CASE
-		WHEN ? AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)
-		THEN 'cancelled' ELSE 'drawn' END WHERE chat=? AND id=? AND state='open'
-		AND (? OR (deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target))`,
+		WHEN ? AND (awaiting=1 OR ((deadline=0 OR deadline>?) AND (target=0 OR entrants<target) AND (comment_target=0 OR comments<comment_target)))
+		THEN 'cancelled' ELSE 'drawn' END, awaiting=0 WHERE chat=? AND id=? AND state='open'
+		AND (? OR (awaiting=0 AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target))))`,
 		cancel, now, chat, id, cancel, now)
 	if err != nil {
 		return lotteryRecord{}, err
@@ -210,31 +138,46 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 			return lotteryRecord{}, err
 		}
 	}
+	if changed == 1 && r.State == "cancelled" && r.Options.PointCost > 0 {
+		_, err = tx.Exec(`UPDATE lottery_accounts AS a SET balance=a.balance+?*(
+			SELECT count(*) FROM lottery_point_spends WHERE lottery=? AND uid=a.uid)
+			WHERE a.chat=? AND a.uid IN (SELECT uid FROM lottery_point_spends WHERE lottery=?)`,
+			r.Options.PointCost, r.ID, r.Chat, r.ID)
+		if err != nil {
+			return lotteryRecord{}, err
+		}
+	}
 	return r, tx.Commit()
 }
 
-// A partial Fisher–Yates shuffle samples tickets uniformly without replacement.
-// Only the selected seats are read from disk, even for a large timed draw.
 func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
-	swaps := make(map[int64]int64)
-	ticketAt := func(i int64) int64 {
-		if seat, ok := swaps[i]; ok {
-			return seat
-		}
-		return i
+	seats := min(r.Count, r.Slots)
+	var tickets []int64
+	var err error
+	if r.Options.PointCost > 0 {
+		tickets, err = weightedLotteryTickets(tx, *r, seats)
+	} else {
+		tickets, err = uniformLotteryTickets(r.Count, seats)
 	}
-	for i := 0; i < min(r.Count, r.Slots); i++ {
-		remaining := int64(r.Count - i)
-		x, err := rand.Int(rand.Reader, big.NewInt(remaining))
-		if err != nil {
-			return err
+	if err != nil {
+		return err
+	}
+	var awards []string
+	for _, prize := range r.Options.Prizes {
+		for range prize.Count {
+			awards = append(awards, prize.Name)
 		}
-		index := x.Int64() + 1
-		ticket := ticketAt(index)
-		swaps[index] = ticketAt(remaining)
+	}
+	if len(r.Options.Prizes) > 0 && len(awards) != r.Slots {
+		return errors.New("lottery prize quantities differ from advertised slots")
+	}
+	for i, ticket := range tickets {
 		var w lotteryWinner
 		if err := tx.QueryRow("SELECT uid,name FROM lottery_entries WHERE lottery=? AND ticket=?", r.ID, ticket).Scan(&w.UID, &w.Name); err != nil {
 			return err
+		}
+		if len(awards) > 0 {
+			w.Prize = awards[i]
 		}
 		r.Winners = append(r.Winners, w)
 	}
@@ -247,12 +190,12 @@ func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
 }
 
 func (s *lotteryStore) Due(chat, now int64) ([]int64, error) {
-	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND state='open'
-		AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target)) ORDER BY id`, chat, now)
+	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND state='open' AND awaiting=0
+		AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target)) ORDER BY id`, chat, now)
 }
 
 func (s *lotteryStore) Dirty(chat int64) ([]int64, error) {
-	return s.ids(`SELECT id FROM lotteries WHERE chat=?
+	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND awaiting=0 AND NOT (card=0 AND state='cancelled')
 		AND (card=0 OR shown_state != state OR shown_count != entrants) ORDER BY id`, chat)
 }
 

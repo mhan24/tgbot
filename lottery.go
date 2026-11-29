@@ -143,7 +143,7 @@ func (b *Bot) createLottery(msg M, chat int64, private bool, args []string) erro
 }
 
 func lotteryDue(r lotteryRecord, now int64) bool {
-	return r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target)
+	return !r.Awaiting && r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target || r.Options.CommentTarget > 0 && r.Comments >= r.Options.CommentTarget)
 }
 
 func (b *Bot) lotteryReceipt(q M, text string) error {
@@ -165,17 +165,27 @@ func (b *Bot) lotteryCallback(q M) error {
 	id, parseErr := strconv.ParseInt(raw, 10, 64)
 	msg, user := obj(q["message"]), obj(q["from"])
 	uid, card := num(user["id"]), num(msg["message_id"])
-	if parseErr != nil || id <= 0 || uid <= 0 || flag(user["is_bot"]) || uid == b.botID || num(obj(msg["chat"])["id"]) != b.group || card <= 0 {
+	chat := num(obj(msg["chat"])["id"])
+	if parseErr != nil || id <= 0 || uid <= 0 || flag(user["is_bot"]) || uid == b.botID || card <= 0 {
 		return answer("请在本群的原抽奖卡片上报名。")
 	}
 	r, err := b.lotteries.Get(b.group, id)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && r.Card != card {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && chat == b.group && r.Card != card {
 		return answer("请在本群的原抽奖卡片上报名。")
 	}
 	if err != nil {
 		return err
 	}
-	if r.State != "open" || lotteryDue(r, time.Now().Unix()) {
+	if chat != b.group {
+		ok, err := b.lotteries.PartnerCard(b.group, id, chat, card)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return answer("请在已签署的群或频道原卡片上报名。")
+		}
+	}
+	if r.State != "open" || r.Awaiting || lotteryDue(r, time.Now().Unix()) {
 		return answer("报名已结束，可用 /winlist 查看。")
 	}
 	if r.Keyword != "" {
@@ -202,8 +212,10 @@ func (b *Bot) lotteryCallback(q M) error {
 		return answer("报名成功！开奖后可在原卡片查看结果。")
 	case "duplicate":
 		return answer("你已经报名了，每人只有一个名额。")
-	default:
+	case "closed":
 		return answer("报名已结束，可用 /winlist 查看。")
+	default:
+		return answer(result)
 	}
 }
 
@@ -215,6 +227,20 @@ func (b *Bot) joinLotteryMember(r lotteryRecord, user M) (string, error) {
 	}
 	if !active(member) {
 		return "ineligible", nil
+	}
+	if r.Options.RequireChannel {
+		subscribed, err := b.subscribed(uid)
+		if err != nil {
+			return "unavailable", err
+		}
+		if !subscribed {
+			return "请先关注主群关联频道后再报名。", nil
+		}
+	}
+	if r.Options.MinMessages > 0 || r.Options.MinPoints > 0 || r.Options.MinInvites > 0 {
+		if missing, err := b.lotteries.ActivityRequirement(r, uid); missing != "" || err != nil {
+			return missing, err
+		}
 	}
 	name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
 	if name == "" {
@@ -239,13 +265,18 @@ func (b *Bot) lotteryKeywordEntry(r lotteryRecord, msg M) error {
 	status, err := b.joinLotteryMember(r, obj(msg["from"]))
 	if err == nil && status == "joined" {
 		// A chat may disable reactions. The ticket is already saved in SQLite.
-		_, _ = b.api.Call("setMessageReaction", M{"chat_id": r.Chat, "message_id": msg["message_id"], "reaction": []M{{"type": "emoji", "emoji": "👍"}}})
+		_, _ = b.api.Call("setMessageReaction", M{"chat_id": num(obj(msg["chat"])["id"]), "message_id": msg["message_id"], "reaction": []M{{"type": "emoji", "emoji": "👍"}}})
+	} else if err == nil && status != "closed" && status != "duplicate" && status != "ineligible" {
+		_, err = b.send(num(obj(msg["chat"])["id"]), status, M{"reply_parameters": M{"message_id": msg["message_id"], "allow_sending_without_reply": true}})
 	}
 	return err
 }
 
 func (b *Bot) publishLottery(r lotteryRecord) error {
-	text, keyboard := lotteryText(r), lotteryKeyboard(r)
+	if r.Awaiting || r.State == "cancelled" && r.Card == 0 {
+		return nil
+	}
+	text, keyboard := lotteryText(r), b.lotteryMarkup(r)
 	var apiErr *APIError
 	if r.Card != 0 {
 		_, err := b.call("editMessageText", M{"chat_id": r.Chat, "message_id": r.Card, "parse_mode": "HTML", "text": text, "reply_markup": keyboard})
@@ -295,5 +326,5 @@ func (b *Bot) lotteryTick() error {
 			firstErr = err
 		}
 	}
-	return firstErr
+	return errors.Join(firstErr, b.syncLotteryPartners(), b.closeLotteryInviteLinks())
 }

@@ -22,7 +22,7 @@ func lotteryKeyword(value string) (string, error) {
 	return keyword, nil
 }
 
-func lotteryPrize(value string) (string, error) {
+func lotteryPrizeName(value string) (string, error) {
 	prize := strings.TrimSpace(value)
 	if prize == "" || utf8.RuneCountInString(prize) > 100 {
 		return "", errors.New("奖品名称请填写 1 到 100 个字。")
@@ -42,7 +42,7 @@ func parseLottery(args []string, now time.Time) (prize string, slots int, deadli
 	if len(args) < 3 {
 		return "", 0, 0, 0, errors.New(lotteryUsage)
 	}
-	prize, err = lotteryPrize(strings.Join(args[2:], " "))
+	prize, err = lotteryPrizeName(strings.Join(args[2:], " "))
 	if err != nil {
 		return "", 0, 0, 0, err
 	}
@@ -80,18 +80,34 @@ func parseLottery(args []string, now time.Time) (prize string, slots int, deadli
 
 func lotteryText(r lotteryRecord) string {
 	var text strings.Builder
-	fmt.Fprintf(&text, "🎁 <b>%s</b>\n抽奖 #%d\n\n中奖名额：%d 人\n报名人数：%d 人\n",
-		html.EscapeString(r.Prize), r.ID, r.Slots, r.Count)
-	if r.Target > 0 {
-		fmt.Fprintf(&text, "开奖条件：报满 %d 人", r.Target)
+	if len(r.Options.Prizes) == 0 {
+		fmt.Fprintf(&text, "🎁 <b>%s</b>\n", html.EscapeString(r.Prize))
 	} else {
+		text.WriteString("🎁 <b>群抽奖</b>\n")
+		if r.State != "drawn" || len(r.Winners) == 0 {
+			text.WriteString(lotteryPrizeList(r.Options.Prizes))
+			text.WriteString("\n")
+		}
+	}
+	fmt.Fprintf(&text, "抽奖 #%d\n\n中奖名额：%d 人\n报名人数：%d 人\n", r.ID, r.Slots, r.Count)
+	switch {
+	case r.Options.CommentTarget > 0:
+		fmt.Fprintf(&text, "开奖条件：有效留言达到 %d 条（当前 %d 条）", r.Options.CommentTarget, r.Comments)
+	case r.Target > 0:
+		fmt.Fprintf(&text, "开奖条件：报满 %d 人", r.Target)
+	case r.Awaiting:
+		text.WriteString("开奖时间：全部会签后开始计时")
+	default:
 		when := time.Unix(r.Deadline, 0).In(time.FixedZone("Asia/Shanghai", 8*3600))
 		fmt.Fprintf(&text, "开奖时间：%s（北京时间）", when.Format("2006-01-02 15:04:05"))
 	}
+	text.WriteString(lotteryRulesText(r))
 	switch r.State {
 	case "open":
-		if r.Keyword != "" {
-			fmt.Fprintf(&text, "\n\n在本群单独发送以下口令即可报名，每人限一次。\n<code>%s</code>", html.EscapeString(r.Keyword))
+		if r.Awaiting {
+			text.WriteString("\n\n等待合作群或频道的管理员确认。全部确认后开放报名。")
+		} else if r.Keyword != "" {
+			fmt.Fprintf(&text, "\n\n在参与本场抽奖的群里单独发送以下口令即可报名，每人限一次。\n<code>%s</code>", html.EscapeString(r.Keyword))
 		} else {
 			text.WriteString("\n\n报名中，每人可报名一次。")
 		}
@@ -103,17 +119,37 @@ func lotteryText(r lotteryRecord) string {
 			break
 		}
 		text.WriteString("\n\n已开奖。🏆 <b>中奖名单</b>")
-		for i, winner := range r.Winners {
-			name := clipRunes(strings.Join(strings.Fields(winner.Name), " "), 20)
-			fmt.Fprintf(&text, "\n%d. %s", i+1, adMemberLink(winner.UID, M{"first_name": name}))
+		if len(r.Options.Prizes) == 0 {
+			for i, winner := range r.Winners {
+				writeLotteryWinner(&text, i, winner)
+			}
+			break
+		}
+		for _, prize := range r.Options.Prizes {
+			fmt.Fprintf(&text, "\n\n<b>%s</b> × %d", html.EscapeString(prize.Name), prize.Count)
+			awarded := 0
+			for i, winner := range r.Winners {
+				if winner.Prize == prize.Name {
+					writeLotteryWinner(&text, i, winner)
+					awarded++
+				}
+			}
+			if awarded < prize.Count {
+				fmt.Fprintf(&text, "\n剩余 %d 份未抽出", prize.Count-awarded)
+			}
 		}
 	}
 	return text.String()
 }
 
+func writeLotteryWinner(text *strings.Builder, i int, winner lotteryWinner) {
+	name := clipRunes(strings.Join(strings.Fields(winner.Name), " "), 20)
+	fmt.Fprintf(text, "\n%d. %s", i+1, adMemberLink(winner.UID, M{"first_name": name}))
+}
+
 func lotteryKeyboard(r lotteryRecord) M {
 	rows := [][]M{}
-	if r.State == "open" && r.Keyword == "" {
+	if r.State == "open" && !r.Awaiting && r.Keyword == "" {
 		rows = append(rows, []M{{"text": "🎟 报名抽奖", "callback_data": fmt.Sprintf("lottery:join:%d", r.ID)}})
 	}
 	return M{"inline_keyboard": rows}
