@@ -39,6 +39,7 @@ func TestUpstreamHTTPJSON(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/error":
+			w.Header().Set("Retry-After", "120")
 			w.WriteHeader(429)
 			fmt.Fprint(w, strings.Repeat("错", 350))
 		default:
@@ -57,7 +58,7 @@ func TestUpstreamHTTPJSON(t *testing.T) {
 	}
 	_, err = httpJSON("GET", srv.URL+"/error", nil, header, time.Second)
 	var status *HTTPStatus
-	if !errors.As(err, &status) || status.Code != 429 || strings.Contains(err.Error(), "错") {
+	if !errors.As(err, &status) || status.Code != 429 || status.RetryAfter != 2*time.Minute || strings.Contains(err.Error(), "错") {
 		t.Fatal(err)
 	}
 	if _, err := decodeObject(strings.NewReader("{}" + strings.Repeat(" ", 16<<20))); err == nil {
@@ -103,6 +104,14 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		case "/secret/busy":
 			w.WriteHeader(429)
 			fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"wait","parameters":{"retry_after":11}}`)
+		case "/secret/getUpdates":
+			fmt.Fprint(w, `{"ok":true,"result":{}}`)
+		case "/secret/getChatMember":
+			fmt.Fprint(w, `{"ok":true,"result":{"status":"restricted"}}`)
+		case "/secret/deleteMessage":
+			fmt.Fprint(w, `{"ok":true,"result":false}`)
+		case "/secret/null":
+			fmt.Fprint(w, `{"ok":true,"result":null}`)
 		case "/secret/broken":
 			fmt.Fprint(w, `{"ok":true}`)
 		case "/secret/revoked":
@@ -126,7 +135,7 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		code      int
 		wait      int
 		permanent bool
-	}{{"busy", 429, 11, false}, {"broken", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
+	}{{"busy", 429, 11, false}, {"broken", 503, 5, false}, {"null", 503, 5, false}, {"getUpdates", 503, 5, false}, {"getChatMember", 503, 5, false}, {"deleteMessage", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
 		_, err := api.Call(tc.method, nil)
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != tc.code || apiErr.RetryAfter != tc.wait || apiErr.Permanent() != tc.permanent || strings.Contains(err.Error(), "/secret/") {
@@ -186,6 +195,7 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if calls > 1 {
+			w.Header().Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
 			w.WriteHeader(503)
 			return
 		}
@@ -196,7 +206,7 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
 		has  string
-	}{{[]string{"2", "eur", "cny"}, "2 EUR = 16 CNY"}, {[]string{"1,000", "USD", "CNY"}, "1000 USD = 7200 CNY"}, {[]string{"USD", "USDT"}, "1.0001 USDT"}} {
+	}{{[]string{"2", "eur", "cny"}, "2 EUR = 16 CNY"}, {[]string{"1,000", "USD", "CNY"}, "1000 USD = 7200 CNY"}, {[]string{"12_345.67", "USD", "USD"}, "12345.67 USD = 12345.67 USD"}, {[]string{"USD", "USDT"}, "1.0001 USDT"}} {
 		reply, err := service.Convert(tc.args)
 		if err != nil || !strings.Contains(reply, tc.has) || !strings.Contains(reply, "2023-11-15 06:13") {
 			t.Fatalf("%v %v", reply, err)
@@ -206,7 +216,7 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "&lt;B&gt;X&lt;/B&gt;") {
 		t.Fatal(err)
 	}
-	for _, a := range []string{"0e2", "-2", "1.123456789", "9999999999999999", ""} {
+	for _, a := range []string{"0e2", "-2", "1,25", ",010", "1.2,3", "1_00", "1,234_567", "1.123456789", "9999999999999999", ""} {
 		if _, err := service.Convert([]string{a, "USD", "CNY"}); err == nil {
 			t.Fatal("accepted", a)
 		}
@@ -222,7 +232,7 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if calls != 2 {
+	if calls != 2 || time.Until(service.failedUntil) < 50*time.Minute {
 		t.Fatalf("failed cooldown; got %d calls", calls)
 	}
 }
@@ -245,6 +255,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 		case "/123456":
 			w.WriteHeader(404)
 		default:
+			w.Header().Set("Retry-After", "600")
 			w.WriteHeader(429)
 		}
 	}))
@@ -283,7 +294,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 		}
 	}
 	got, err := b.Query([]string{"45717360"})
-	if err != nil || got != text || calls != 3 {
+	if err != nil || got != text || calls != 3 || time.Until(b.failedUntil) < 9*time.Minute {
 		t.Fatal(calls, err)
 	}
 	if _, err := db.Exec("UPDATE bin_cache SET fetched=0"); err != nil {

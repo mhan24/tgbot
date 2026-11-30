@@ -28,6 +28,7 @@ type Bot struct {
 	bin                                            *BinLookup
 	lotteries                                      *lotteryStore
 	lastLotteryChecked                             int64
+	awaitingCheckpoint                             int64
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
 	maintenanceAt                                  map[string]time.Time
@@ -47,7 +48,7 @@ func channelLink(value string) string {
 	return "https://t.me/" + match[1] + match[3]
 }
 
-func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
+func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
 	group, channel, err := configuredChats(cfg)
 	if err != nil {
 		return nil, err
@@ -72,6 +73,15 @@ func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
 	if b.groupLabel == "" {
 		b.groupLabel = cfg["GROUP_ID"]
 	}
+	b.ai = newAI(cfg)
+	return b, nil
+}
+
+func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
+	b, err := configuredBot(db, cfg, api)
+	if err != nil {
+		return nil, err
+	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at INTEGER,actor INTEGER,target INTEGER,action TEXT,detail TEXT);
@@ -91,7 +101,6 @@ CREATE INDEX IF NOT EXISTS audit_at ON audit(at);`)
 	if b.lotteries, err = newLotteryStore(db); err != nil {
 		return nil, err
 	}
-	b.ai = newAI(cfg)
 	b.chatAI = newChatAI(b)
 	if b.ads, err = newAdGuard(b); err != nil {
 		return nil, err
@@ -160,18 +169,25 @@ func (b *Bot) setVerificationPermissions(uid int64, allowed bool) error {
 	return err
 }
 
-func (b *Bot) identify() (bool, error) {
+func (b *Bot) identify() error {
 	me, err := b.call("getMe", M{})
 	if err != nil {
-		return false, err
+		return err
 	}
 	b.username, b.botID = str(obj(me)["username"]), num(obj(me)["id"])
 	if b.username == "" || b.botID == 0 {
-		return false, errors.New("Telegram returned an invalid bot identity")
+		return errors.New("Telegram returned an invalid bot identity")
 	}
 	info, err := b.call("getWebhookInfo", M{})
 	if err != nil {
-		return false, err
+		return err
+	}
+	url, ok := obj(info)["url"].(string)
+	if !ok {
+		return errors.New("Telegram returned invalid webhook information")
+	}
+	if url != "" {
+		return errors.New("Telegram 已设置 webhook，请先停用 webhook，再启动长轮询")
 	}
 	for _, target := range []struct {
 		id   int64
@@ -179,37 +195,37 @@ func (b *Bot) identify() (bool, error) {
 	}{{b.group, "supergroup"}, {b.channel, "channel"}} {
 		chat, err := b.call("getChat", M{"chat_id": target.id})
 		if err != nil {
-			return false, err
+			return err
 		}
 		if obj(chat)["type"] != target.kind || flag(obj(chat)["is_direct_messages"]) {
-			return false, fmt.Errorf("Telegram chat %d must be a %s", target.id, target.kind)
+			return fmt.Errorf("Telegram chat %d must be a %s", target.id, target.kind)
 		}
 	}
 	channel, err := b.member(b.channel, b.botID)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !isAdmin(channel) {
-		return false, fmt.Errorf("bot must be administrator in channel %d", b.channel)
+		return fmt.Errorf("bot must be administrator in channel %d", b.channel)
 	}
 	group, err := b.member(b.group, b.botID)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !isAdmin(group) {
-		return false, fmt.Errorf("bot must be administrator in group %d", b.group)
+		return fmt.Errorf("bot must be administrator in group %d", b.group)
 	}
 	if group["status"] != "creator" {
 		for _, right := range []string{"can_delete_messages", "can_restrict_members", "can_invite_users"} {
 			if !flag(group[right]) {
-				return false, fmt.Errorf("missing administrator right %s in group %d", right, b.group)
+				return fmt.Errorf("missing administrator right %s in group %d", right, b.group)
 			}
 		}
 	}
-	return str(obj(info)["url"]) != "", nil
+	return nil
 }
 func (b *Bot) status() string {
-	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds ai=%t/%s search=%t adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, b.ai.Enabled(), b.ai.Model, b.ai.SearchEnabled(), b.ads.Enabled())
+	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds ai=%t/%s search=%t adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, b.ai.Enabled(), b.ai.Model, b.ai.SearchEnabled(), b.ai.AdEnabled())
 }
 
 func (b *Bot) helpText() string {
@@ -278,6 +294,9 @@ func (b *Bot) handle(update M) error {
 		uid := num(user["id"])
 		if uid == 0 {
 			return nil
+		}
+		if isAdmin(newMember) && !isAdmin(old) {
+			return b.verification.Exempt(uid)
 		}
 		if !active(old) && active(newMember) {
 			return b.verification.Admit(user, "member", b.group, obj(event["from"]), "")
@@ -437,6 +456,9 @@ func (b *Bot) dispatch(update M) error {
 	if err == nil {
 		delete(b.failures, id)
 		return nil
+	}
+	if temporaryDatabaseError(err) {
+		return err
 	}
 	var apiErr *APIError
 	action := "update_abandoned"

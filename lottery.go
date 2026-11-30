@@ -89,7 +89,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 		return err
 	}
 	now := time.Now().Unix()
-	if command == "/cancel" || lotteryDue(r, now) {
+	if r.State == "open" && (command == "/cancel" || lotteryDue(r, now)) {
 		r, err = b.finishLottery(r, command == "/cancel", now)
 		if err != nil {
 			return err
@@ -97,12 +97,14 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 		if lotteryDue(r, now) {
 			return b.lotteryReply(chat, lotteryAvatarChecking)
 		}
+		if command == "/cancel" {
+			if err := b.publishLottery(r); err != nil {
+				return err
+			}
+		}
 	}
 	if command == "/winlist" {
 		return b.lotteryReply(chat, lotteryText(r))
-	}
-	if err := b.publishLottery(r); err != nil {
-		return err
 	}
 	if r.State == "drawn" {
 		return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已开奖，可用 /winlist %d 查看。", r.ID, r.ID))
@@ -283,15 +285,31 @@ func (b *Bot) lotteryKeywordEntry(r lotteryRecord, msg M) error {
 	return err
 }
 
-func (b *Bot) publishLottery(r lotteryRecord) (err error) {
+func (b *Bot) publishLottery(r lotteryRecord) error {
 	if r.Awaiting || r.State == "cancelled" && r.Card == 0 {
 		return nil
 	}
+	chat := r.PublicationChat()
+	var limited bool
+	if err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=? AND retry_at>unixepoch())", chat).Scan(&limited); err != nil {
+		return err
+	}
+	if limited {
+		return b.reportLotteryPublication(r, true)
+	}
+	err := b.sendLotteryCard(r)
+	failed := err != nil
+	var api *APIError
+	if errors.As(err, &api) && api.Code == 429 {
+		retryAt := time.Now().Add(telegramRetryDelay(err, 5*time.Second)).Unix()
+		err = b.lotteries.delayCards(chat, retryAt)
+	}
+	return errors.Join(err, b.reportLotteryPublication(r, failed))
+}
+
+func (b *Bot) sendLotteryCard(r lotteryRecord) error {
 	text, keyboard := lotteryText(r), b.lotteryMarkup(r)
 	chat := r.PublicationChat()
-	if r.HasPublicationNotice() {
-		defer func() { err = errors.Join(err, b.reportLotteryPublication(r, err != nil)) }()
-	}
 	if chat != b.group {
 		text += "\n\n报名须为主群成员：" + html.EscapeString(b.groupLabel)
 	}

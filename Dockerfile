@@ -4,10 +4,9 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY *.go verify_page.html ./
-COPY scripts/command_descriptions.json ./scripts/
-RUN --network=none --mount=type=cache,target=/root/.cache/go-build \
+RUN --network=none --mount=type=cache,id=tgbot-go-build,target=/root/.cache/go-build \
     go test -trimpath -tags 'netgo osusergo sqlite_omit_load_extension' ./...
-RUN --mount=type=cache,target=/root/.cache/go-build \
+RUN --network=none --mount=type=cache,id=tgbot-go-build,target=/root/.cache/go-build \
     go build -trimpath -tags 'netgo osusergo sqlite_omit_load_extension' \
     -ldflags '-s -w -linkmode external -extldflags -static' -o /out/tgbot .
 

@@ -38,7 +38,6 @@ type AdGuard struct {
 	done      chan struct{}
 	start     sync.Once
 	stop      sync.Once
-	inflight  int // submit and drain are serialized by the update loop
 	revision  uint64
 	pending   map[int64]uint64
 }
@@ -62,7 +61,6 @@ CREATE INDEX IF NOT EXISTS ad_pending_kicks ON ad_warnings(at) WHERE count>=3;`)
 }
 
 func (g *AdGuard) Enabled() bool { return g.b.ai.AdEnabled() }
-func (g *AdGuard) Busy() bool    { return g.inflight > 0 }
 func (g *AdGuard) Close()        { g.stop.Do(func() { close(g.done) }) }
 func (g *AdGuard) Whitelisted(uid int64) (bool, error) {
 	var found bool
@@ -96,7 +94,6 @@ func (g *AdGuard) Submit(message M) error {
 	select {
 	case g.jobs <- adJob{id: id, uid: uid, user: user, text: text, revision: g.revision}:
 		g.pending[id] = g.revision
-		g.inflight++
 	default:
 		log.Printf("Ad check backlog full, skipped uid=%d", uid)
 	}
@@ -156,8 +153,7 @@ func (g *AdGuard) Drain() error {
 	for {
 		select {
 		case r := <-g.results:
-			g.inflight--
-			if g.pending[r.job.id] != r.job.revision {
+			if revision, ok := g.pending[r.job.id]; !ok || revision != r.job.revision {
 				continue
 			}
 			delete(g.pending, r.job.id)
@@ -375,7 +371,10 @@ func (g *AdGuard) Command(message M, name string) error {
 }
 
 func (g *AdGuard) target(message M, args []string) (int64, M) {
-	if len(args) > 0 {
+	if len(args) > 1 {
+		return 0, nil
+	}
+	if len(args) == 1 {
 		for _, r := range args[0] {
 			if r < '0' || r > '9' {
 				return 0, nil
@@ -387,6 +386,9 @@ func (g *AdGuard) target(message M, args []string) (int64, M) {
 		}
 		member, _ := g.b.call("getChatMember", M{"chat_id": g.b.group, "user_id": uid})
 		return uid, obj(obj(member)["user"])
+	}
+	if num(obj(message["chat"])["id"]) > 0 {
+		return 0, nil
 	}
 	reply := obj(message["reply_to_message"])
 	user := obj(reply["from"])

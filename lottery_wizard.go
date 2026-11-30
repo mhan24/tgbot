@@ -372,13 +372,15 @@ func (b *Bot) deliverConfirmedDraft(q M, d lotteryDraft, r lotteryRecord) error 
 	var publishErr, pinErr error
 	if !r.Awaiting && r.State == "open" && r.Card == 0 {
 		publishErr = b.publishLottery(r)
-		if r.HasPublicationNotice() && publishErr == nil {
+		if publishErr == nil {
 			var err error
 			r, err = b.lotteries.Get(r.Chat, r.ID)
 			if err != nil {
 				return err
 			}
-			publishErr = b.syncPartnerCards(r, time.Now().Unix())
+			if r.Card > 0 && r.HasPublicationNotice() {
+				publishErr = b.syncPartnerCards(r, time.Now().Unix())
+			}
 		}
 		if r.Options.Pin {
 			pinErr = b.syncLotteryPins()
@@ -392,7 +394,7 @@ func (b *Bot) deliverConfirmedDraft(q M, d lotteryDraft, r lotteryRecord) error 
 		if err != nil {
 			return errors.Join(publishErr, pinErr, err)
 		}
-	case publishErr != nil:
+	case publishErr != nil || r.Card == 0 && r.State == "open":
 		text = fmt.Sprintf("抽奖 #%d 的报名卡暂未发出，机器人会自动重试。", r.ID)
 	default:
 		text = fmt.Sprintf("已确认发布抽奖 #%d。发送 /winlist %d 查看进度。", r.ID, r.ID)

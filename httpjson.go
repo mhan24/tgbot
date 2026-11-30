@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -39,9 +40,31 @@ func num(v any) int64 {
 	return 0
 }
 
-type HTTPStatus struct{ Code int }
+type HTTPStatus struct {
+	Code       int
+	RetryAfter time.Duration
+}
 
 func (e *HTTPStatus) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+// Retry-After accepts whole seconds or an HTTP date.
+func retryAfter(header string) time.Duration {
+	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64((1<<63-1)/int64(time.Second)))) * time.Second
+	}
+	if date, err := http.ParseTime(header); err == nil {
+		return max(0, time.Until(date))
+	}
+	return 0
+}
+
+func httpRetryDelay(err error, minimum time.Duration) time.Duration {
+	var status *HTTPStatus
+	if errors.As(err, &status) {
+		return max(minimum, status.RetryAfter)
+	}
+	return minimum
+}
 
 // Keep JSON numbers as decimals, including Telegram IDs and exchange rates.
 func decodeObject(r io.Reader) (M, error) {
@@ -103,7 +126,7 @@ func httpJSONContext(ctx context.Context, method, url string, body any, headers 
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, &HTTPStatus{Code: res.StatusCode}
+		return nil, &HTTPStatus{Code: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"))}
 	}
 	return decodeObject(res.Body)
 }

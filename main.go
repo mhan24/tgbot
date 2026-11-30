@@ -63,7 +63,7 @@ func runCLI(path string, args []string) error {
 	default:
 		return errors.New(usage)
 	}
-	db, err := openDB(path, false)
+	db, err := openDB(path, mode == "--check" || mode == "--update-commands")
 	if err != nil {
 		return err
 	}
@@ -78,30 +78,35 @@ func runCLI(path string, args []string) error {
 	if len(cfg) == 0 {
 		return errors.New("首次启动请先运行 docker compose run --rm bot --configure。")
 	}
+	group, err := strconv.ParseInt(cfg["GROUP_ID"], 10, 64)
+	if err != nil || group >= 0 {
+		return errors.New("GROUP_ID 需要填写超级群的负数 ID")
+	}
+	if err := checkDatabaseGroup(db, group); err != nil {
+		return err
+	}
 	if mode == "--update-commands" {
-		group, err := strconv.ParseInt(cfg["GROUP_ID"], 10, 64)
-		if err != nil || group >= 0 || cfg["TELEGRAM_BOT_TOKEN"] == "" {
+		if cfg["TELEGRAM_BOT_TOKEN"] == "" {
 			return errors.New("同步菜单需要 TELEGRAM_BOT_TOKEN 和有效的 GROUP_ID。")
 		}
 		return updateCommands(NewTelegram(cfg["TELEGRAM_BOT_TOKEN"]), group)
+	}
+	if mode == "--check" {
+		b, err := configuredBot(db, cfg, nil)
+		if err != nil {
+			return err
+		}
+		if err := b.identify(); err != nil {
+			return err
+		}
+		fmt.Printf("ok %s webhook=-\n", b.status())
+		return nil
 	}
 	b, err := newBot(db, cfg, nil)
 	if err != nil {
 		return err
 	}
 	defer b.ads.Close()
-	if mode == "--check" {
-		active, err := b.identify()
-		if err != nil {
-			return err
-		}
-		webhook := "-"
-		if active {
-			webhook = "active"
-		}
-		fmt.Printf("ok %s webhook=%s\n", b.status(), webhook)
-		return nil
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return b.run(ctx)

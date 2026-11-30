@@ -20,7 +20,7 @@
    docker compose run --rm bot --configure
    ```
 
-   配置写入 `./data/bot.sqlite3` 的 `settings(key, value)` 表。库里含有机器人 token 和 API 密钥，请仅允许容器用户和主机管理员访问数据目录。重建容器后会继续使用这份数据库。
+   配置写入 `./data/bot.sqlite3` 的 `settings(key, value)` 表。库里含有机器人 token 和 API 密钥，请仅允许容器用户和主机管理员访问数据目录。重建容器后会继续使用这份数据库。机器人开始收取消息后，数据库便与该主群绑定。部署到另一个主群时，为新群准备独立的数据目录，原群的验证、白名单和警告记录会留在原库。
 
 3. **接入 HTTPS。** 默认情况下，验证页发布在宿主机的 `127.0.0.1:8787`。例如，验证页地址填的是 `https://shop.example.com/tg-verify`，在该域名的宿主机 Caddy 配置中加入以下规则。代理需保留 GET、POST 请求的路径和查询参数。
 
@@ -32,7 +32,7 @@
 
    如果反向代理也在容器里，可在 `compose.override.yaml` 中用 `ports: !override` 把宿主机的绑定地址改为代理可达的私有网桥地址，该语法需要 Compose 2.24.4 或更高版本。根据主机需要，也可在此文件里调整 `services.bot.user` 和数据卷的宿主路径，容器内挂载点保持 `/var/lib/tgbot`。若站点限制 iframe 嵌入，请允许 Telegram 网页版打开验证页。
 
-4. **检查并启动。** 运行检查后，核对机器人、群和频道，确认显示 `webhook=-`，再启动服务。同一个 token 只运行一个长轮询实例。
+4. **检查并启动。** 此检查以只读方式打开 SQLite。核对机器人、群和频道，确认显示 `webhook=-`，再启动服务。同一个 token 只运行一个长轮询实例。
 
    ```sh
    docker compose run --rm bot --check

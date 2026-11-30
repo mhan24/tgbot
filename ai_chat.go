@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -89,13 +90,17 @@ func (c *ChatAI) history(message M) aiHistory {
 	quoteID, id := num(quoted["message_id"]), num(message["message_id"])
 	thread := num(message["message_thread_id"])
 	text := str(quoted["text"])
-	if text == "" {
-		text = str(quoted["caption"])
+	if selection := obj(message["quote"]); selection != nil {
+		text = str(selection["text"])
+	} else {
+		if text == "" {
+			text = str(quoted["caption"])
+		}
+		if aiImageID(quoted) != "" {
+			text = "（图片） " + text
+		}
 	}
 	text = clipRunes(strings.TrimSpace(text), 500)
-	if aiImageID(quoted) != "" {
-		text = strings.TrimSpace("（图片） " + text)
-	}
 	var lines []string
 	if text != "" {
 		lines = append(lines, "[引用] "+displayName(obj(quoted["from"]))+"："+text)
@@ -184,6 +189,23 @@ func (c *ChatAI) call(method string, p M) (any, error) {
 	return c.b.call(method, p)
 }
 
+// A flood response explicitly rejects the send. Other transport failures can
+// occur after delivery, so retrying them could duplicate an answer.
+func (c *ChatAI) sendAnswer(p M) error {
+	_, err := c.call("sendMessage", p)
+	var api *APIError
+	if !errors.As(err, &api) || api.Code != 429 {
+		return err
+	}
+	select {
+	case <-c.b.ai.ctx.Done():
+		return c.b.ai.ctx.Err()
+	case <-time.After(telegramRetryDelay(err, time.Second)):
+		_, err = c.call("sendMessage", p)
+		return err
+	}
+}
+
 func (c *ChatAI) thinking(chat, id int64, reply M) bool {
 	if id == 0 {
 		return false
@@ -270,7 +292,7 @@ func (c *ChatAI) Reply(message M, question string) error {
 	}
 	history := c.history(message)
 	imageID := aiImageID(message)
-	if imageID == "" {
+	if imageID == "" && obj(message["quote"]) == nil {
 		imageID = aiImageID(obj(message["reply_to_message"]))
 	}
 	c.workers.Add(1)
@@ -307,7 +329,7 @@ func (c *ChatAI) Reply(message M, question string) error {
 		}
 		for _, part := range parts {
 			reply["chat_id"], reply["text"], reply["parse_mode"] = chat, part, "HTML"
-			if _, err := c.call("sendMessage", reply); err != nil {
+			if err := c.sendAnswer(reply); err != nil {
 				if c.b.ai.ctx.Err() != nil {
 					return
 				}

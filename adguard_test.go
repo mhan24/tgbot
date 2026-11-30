@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+func (g *AdGuard) Busy() bool { return len(g.pending) > 0 }
+
 type adTestTelegram struct {
 	calls   []string
 	replies []string
@@ -36,14 +38,14 @@ func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.v.b.ai.typesafeKey = "test"
 	g := f.v.b.ads
-	enqueue := func(uid int64) {
-		g.inflight++
-		g.results <- adResult{job: adJob{id: uid, uid: uid}, isAd: true, score: 1}
+	enqueue := func(id, uid int64) {
+		g.pending[id] = 1
+		g.results <- adResult{job: adJob{id: id, uid: uid, revision: 1}, isAd: true, score: 1}
 	}
 	f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(10,2,0)")
 	f.api.errors["unbanChatMember"] = &APIError{Method: "unbanChatMember", Code: 429, RetryAfter: 120}
-	enqueue(10)
-	enqueue(11)
+	enqueue(10, 10)
+	enqueue(11, 11)
 	if err := g.Drain(); err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +57,7 @@ func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 		t.Fatal("moderation queue did not finish both decisions")
 	}
 	// More messages must not bring forward Telegram's retry deadline.
-	g.inflight++
-	g.results <- adResult{job: adJob{id: 99, uid: 10}, isAd: true, score: 1}
+	enqueue(99, 10)
 	if err := g.Drain(); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +75,7 @@ func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 		t.Fatal("deferred removal did not survive restart", err)
 	}
 	f.exec("DROP TABLE ad_whitelist")
-	enqueue(12)
+	enqueue(12, 12)
 	if err := g.Drain(); err == nil {
 		t.Fatal("database failure should reach maintenance")
 	}
@@ -162,6 +163,23 @@ func TestAdModerationAndWhitelist(t *testing.T) {
 	}
 }
 
+func TestAdCommandsRequireOneTarget(t *testing.T) {
+	f := makeVerificationFixture(t)
+	msg := M{"chat": M{"id": f.v.b.group}, "reply_to_message": M{"from": M{"id": 99}}}
+	f.exec("INSERT INTO ad_warnings VALUES(99,2,0)")
+	if err := f.v.b.ads.clear(f.v.b.group, 1, msg, []string{"99", "100"}); err != nil {
+		t.Fatal(err)
+	}
+	msg["chat"] = M{"id": 1}
+	if err := f.v.b.ads.clear(1, 1, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=99").Scan(&count); err != nil || count != 2 {
+		t.Fatal("ambiguous target cleared warnings", err)
+	}
+}
+
 func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.v.b.ai.typesafeKey = "test"
@@ -195,7 +213,6 @@ func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated := adJob{id: 21, uid: 2, revision: 2}
-	restarted.inflight = 2
 	restarted.pending[21] = 2
 	restarted.results <- adResult{job: updated, isAd: false}
 	updated.revision = 1

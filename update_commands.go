@@ -1,43 +1,24 @@
 package main
 
 import (
-	"bytes"
-	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"time"
 )
 
-//go:embed scripts/command_descriptions.json
-var commandMenuJSON []byte
-
-// Keep the order of the deployed command list when adding missing commands.
-func menuDescriptions() ([]string, map[string]string, error) {
-	dec := json.NewDecoder(bytes.NewReader(commandMenuJSON))
-	if _, err := dec.Token(); err != nil {
-		return nil, nil, err
-	}
-	var order []string
-	descriptions := map[string]string{}
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			return nil, nil, err
-		}
-		name, ok := key.(string)
-		if !ok {
-			return nil, nil, errors.New("invalid command name")
-		}
-		var desc string
-		if err = dec.Decode(&desc); err != nil {
-			return nil, nil, err
-		}
-		order = append(order, name)
-		descriptions[name] = desc
-	}
-	return order, descriptions, nil
+// Preserve each deployed menu's order and append missing commands in this order.
+var commandMenu = []struct{ name, description string }{
+	{"start", "私聊开始使用机器人"},
+	{"help", "查看机器人功能与入群验证规则"},
+	{"rate", "汇率换算，例如 /rate 100 USD CNY"},
+	{"bin", "查询卡 BIN 信息，例如 /bin 45717360"},
+	{"whitelist", "广告白名单：add / remove / list（仅管理员）"},
+	{"clearwarn", "清空成员的广告警告（仅管理员）"},
+	{"create", "创建抽奖，选择发布群、频道及是否置顶报名卡（管理员）"},
+	{"points", "查看发言积分和可用余额"},
+	{"winlist", "查看抽奖进度或中奖名单"},
+	{"cancel", "放弃当前草稿，或按编号取消抽奖（仅管理员）"},
 }
 
 func updateCommands(api Telegram, group int64) error {
@@ -49,9 +30,9 @@ func updateCommands(api Telegram, group int64) error {
 }
 
 func syncCommandMenus(api Telegram, group int64, sleep func(time.Duration)) (int, int, error) {
-	order, descriptions, err := menuDescriptions()
-	if err != nil {
-		return 0, 0, err
+	descriptions := make(map[string]string, len(commandMenu))
+	for _, cmd := range commandMenu {
+		descriptions[cmd.name] = cmd.description
 	}
 	call := func(method string, data M) (any, error) {
 		for attempt := 1; ; attempt++ {
@@ -95,7 +76,7 @@ func syncCommandMenus(api Telegram, group int64, sleep func(time.Duration)) (int
 			if len(old) == 0 && (scope["type"] != "default" || lang != "") {
 				continue
 			}
-			next := make([]any, 0, len(order))
+			next := make([]any, 0, len(commandMenu))
 			exists := map[string]bool{}
 			for _, item := range old {
 				name := str(obj(item)["command"])
@@ -104,9 +85,9 @@ func syncCommandMenus(api Telegram, group int64, sleep func(time.Duration)) (int
 					exists[name] = true
 				}
 			}
-			for _, name := range order {
-				if !exists[name] {
-					next = append(next, M{"command": name, "description": descriptions[name]})
+			for _, cmd := range commandMenu {
+				if !exists[cmd.name] {
+					next = append(next, M{"command": cmd.name, "description": cmd.description})
 				}
 			}
 			if reflect.DeepEqual(old, next) {

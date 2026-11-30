@@ -174,6 +174,16 @@ func TestLotteryInviteCleanupContinuesAfterPermissionFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	previousGroup := b.group
+	b.group = -801
+	if err := b.closeLotteryInviteLinks(); err != nil {
+		t.Fatal(err)
+	}
+	var postponed int
+	if err := b.db.QueryRow("SELECT count(*) FROM lottery_invite_links WHERE revoke_after>0").Scan(&postponed); err != nil || postponed != 0 || api.revoked {
+		t.Fatal("processed an invite belonging to another managed group", postponed, err)
+	}
+	b.group = previousGroup
 	for range 2 {
 		if err := b.closeLotteryInviteLinks(); err != nil {
 			t.Fatal(err)
@@ -223,6 +233,16 @@ func TestLotteryReferralRequiresVerifiedNewMembership(t *testing.T) {
 		if err := b.db.QueryRow("SELECT count(*) FROM lottery_referrals WHERE credited=1 AND inviter=1").Scan(&got); err != nil || got != want {
 			t.Fatal(got, want, err)
 		}
+	}
+	if _, err := b.db.Exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state) VALUES(1,?,'member','n',unixepoch()+240,'challenge')", b.group); err != nil {
+		t.Fatal(err)
+	}
+	open(29)
+	if api.requests != 0 {
+		t.Fatal("issued an invite for a member still in verification")
+	}
+	if _, err := b.db.Exec("DELETE FROM verification WHERE uid=1"); err != nil {
+		t.Fatal(err)
 	}
 	open(1)
 	join(20, "member", "left")

@@ -185,3 +185,40 @@ func (a *publicationMemberOverride) Call(method string, p M) (any, error) {
 	}
 	return a.Telegram.Call(method, p)
 }
+
+func TestHomeCardLookupIgnoresDrawFromFormerManagedGroup(t *testing.T) {
+	f := newLotteryChatTest(t)
+	a := makeTargetOwnerMock(f)
+	a.owned[a.group] = true
+	r := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: a.group}, "")
+	f.tick()
+	r, err := f.b.lotteries.Get(f.b.group, r.ID)
+	if err != nil || r.Card <= 0 {
+		t.Fatal(r, err)
+	}
+	if _, err = f.b.lotteries.ByCard(a.group, r.Card); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("home reply resolved a draw owned by another group", err)
+	}
+}
+
+func TestCancelledDrawSkipsUndeliveredPartner(t *testing.T) {
+	f := newLotteryChatTest(t)
+	a := makeTargetOwnerMock(f)
+	a.owned[a.channel] = true
+	r := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group, PublishChannel: a.channel}, "")
+	a.failSend = a.channel
+	if err := f.b.lotteryTick(); err == nil {
+		t.Fatal("expected channel publication to fail")
+	}
+	f.command(1, 1, "/cancel "+strconv.FormatInt(r.ID, 10))
+	a.failSend = 0
+	if _, err := f.b.db.Exec("UPDATE lottery_partners SET retry_at=0"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	var card int64
+	var done, problem bool
+	if err := f.b.db.QueryRow("SELECT card,done,problem FROM lottery_partners WHERE lottery=? AND chat=?", r.ID, a.channel).Scan(&card, &done, &problem); err != nil || card != 0 || !done || problem || len(a.posts[a.channel]) != 0 {
+		t.Fatal("cancelled draw sent a first post to an unreached channel or left work queued", card, done, problem, err)
+	}
+}

@@ -27,7 +27,7 @@ func (v *verificationTelegram) Call(method string, p M) (any, error) {
 		if num(p["chat_id"]) == -1002 {
 			return M{"status": v.channelStatus, "is_member": v.channelStatus == "restricted"}, nil
 		}
-		return M{"status": v.groupStatus}, nil
+		return M{"status": v.groupStatus, "is_member": v.groupStatus == "restricted"}, nil
 	case "getChat":
 		return M{"bio": v.bio, "permissions": M{"can_send_messages": true}}, nil
 	case "sendMessage":
@@ -214,10 +214,11 @@ func TestAdmissionDeliveryTimeoutAndRetry(t *testing.T) {
 		t.Fatal("delivery retry missing")
 	}
 	delete(f.api.errors, "sendMessage")
-	f.exec("UPDATE verification SET retry_at=0")
+	f.exec("UPDATE verification SET retry_at=0,expires=unixepoch()+5")
+	beforeDelivery := time.Now().Unix()
 	f.tick()
-	if !f.row(2).sent {
-		t.Fatal("delivery did not recover")
+	if r = f.row(2); !r.sent || r.expires < beforeDelivery+int64(f.v.b.verifySeconds) {
+		t.Fatal("retried card did not provide its full verification period")
 	}
 	f.api.errors["declineChatJoinRequest"] = &APIError{Code: 403, Description: "not enough rights"}
 	f.exec("UPDATE verification SET expires=0")
@@ -283,6 +284,103 @@ func TestAdmissionNewRequestAfterUnobservedDeparture(t *testing.T) {
 	}
 }
 
+func TestReturningMemberMustStillFollowChannel(t *testing.T) {
+	for _, kind := range []string{"member", "request"} {
+		t.Run(kind, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			first := f.admit(2, "member", "")
+			f.complete(first, 200)
+			if err := f.v.Forget(2); err != nil {
+				t.Fatal(err)
+			}
+			f.api.channelStatus = "left"
+			r := f.admit(2, kind, "")
+			if r == nil || r.state != "challenge" || r.nonce == first.nonce || !r.sent {
+				t.Fatal("used old proof without current channel membership")
+			}
+			f.complete(r, 403)
+			if len(f.api.requests["approveChatJoinRequest"]) != 0 {
+				t.Fatal("approved a former subscriber")
+			}
+		})
+	}
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "member", "")
+	f.complete(r, 200)
+	if err := f.v.Forget(2); err != nil {
+		t.Fatal(err)
+	}
+	f.api.bio = "t.me/sooo?start=a_123"
+	if f.admit(2, "member", "") != nil || len(f.api.requests["unbanChatMember"]) != 1 {
+		t.Fatal("returning member skipped profile rule")
+	}
+}
+
+func TestPermissionRecoveryRevalidatesBeforeGranting(t *testing.T) {
+	for _, kind := range []string{"member", "request"} {
+		for _, proof := range []string{"unsubscribed", "expired", "allowed"} {
+			t.Run(kind+"/"+proof, func(t *testing.T) {
+				f := makeVerificationFixture(t)
+				r := f.admit(2, kind, "")
+				method := "approveChatJoinRequest"
+				if kind == "member" {
+					f.api.groupStatus = "restricted"
+					method = "restrictChatMember"
+				} else {
+					f.api.groupStatus = "left"
+				}
+				f.api.errors[method] = &APIError{Code: 429, RetryAfter: 90}
+				f.complete(r, 200)
+				delete(f.api.errors, method)
+				if proof == "unsubscribed" {
+					f.api.channelStatus = "left"
+				} else if proof == "expired" {
+					f.exec("UPDATE verification SET expires=0")
+				}
+				f.exec("UPDATE verification SET retry_at=0")
+				f.tick()
+				row := f.row(2)
+				if proof == "allowed" {
+					if row == nil || row.nonce != r.nonce || !(row.approved || row.restored) {
+						t.Fatal("did not finish valid permission work")
+					}
+				} else if row == nil || row.state != "challenge" || row.approved || row.restored || row.nonce == r.nonce {
+					t.Fatal("granted pending permission with a stale proof")
+				}
+			})
+		}
+	}
+}
+
+func TestApprovalCanRecoverLostTelegramReceipt(t *testing.T) {
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "request", "")
+	f.api.errors["approveChatJoinRequest"] = &APIError{Code: 400, Description: "Bad Request: HIDE_REQUESTER_MISSING"}
+	f.complete(r, 200)
+	f.complete(r, 200)
+	if !f.row(2).approved || len(f.api.requests["approveChatJoinRequest"]) != 1 {
+		t.Fatal("discarded existing membership")
+	}
+}
+
+func TestAdminBotInviteRetiresFailedBan(t *testing.T) {
+	f := makeVerificationFixture(t)
+	bot := M{"id": 8, "is_bot": true}
+	f.api.errors["banChatMember"] = &APIError{Code: 429, RetryAfter: 60}
+	if err := f.v.Admit(bot, "member", f.v.b.group, nil, ""); err != nil || f.row(8) == nil {
+		t.Fatal("ban retry missing", err)
+	}
+	f.api.groupStatus = "creator"
+	if err := f.v.Admit(bot, "member", f.v.b.group, M{"id": 42}, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if f.row(8) != nil || len(f.api.requests["banChatMember"]) != 1 {
+		t.Fatal("retried an obsolete ban")
+	}
+}
+
 func TestAdmissionProfileRejectionRetries(t *testing.T) {
 	f := makeVerificationFixture(t)
 	first := f.admit(2, "request", "")
@@ -337,6 +435,9 @@ func TestAdmissionPermissionFailures(t *testing.T) {
 			method, action := "approveChatJoinRequest", "verification_approve_gaveup"
 			if kind == "member" {
 				method, action = "restrictChatMember", "verification_restore_gaveup"
+				f.api.groupStatus = "restricted"
+			} else {
+				f.api.groupStatus = "left"
 			}
 			f.api.errors[method] = &APIError{Code: 500}
 			f.complete(r, 200)
@@ -362,6 +463,7 @@ func TestAdmissionPermissionFailures(t *testing.T) {
 	}
 	f := makeVerificationFixture(t)
 	r := f.admit(2, "request", "")
+	f.api.groupStatus = "left"
 	f.api.errors["approveChatJoinRequest"] = &APIError{Code: 400, Description: "HIDE_REQUESTER_MISSING"}
 	f.complete(r, 410)
 	if f.row(2) != nil {
