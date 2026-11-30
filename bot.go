@@ -134,6 +134,18 @@ func (b *Bot) send(chat int64, text string, extras ...M) (M, error) {
 	return obj(r), err
 }
 
+func topicParams(msg M) M {
+	if thread := num(msg["message_thread_id"]); flag(msg["is_topic_message"]) && thread > 0 {
+		return M{"message_thread_id": thread}
+	}
+	return M{}
+}
+
+func (b *Bot) commandReply(msg M, text string) error {
+	_, err := b.send(num(obj(msg["chat"])["id"]), text, topicParams(msg))
+	return err
+}
+
 func (b *Bot) audit(actor, target int64, action, detail string) error {
 	_, err := b.db.Exec("INSERT INTO audit(at,actor,target,action,detail) VALUES(?,?,?,?,?)", time.Now().Unix(), actor, target, action, detail)
 	return err
@@ -242,16 +254,13 @@ func (b *Bot) helpText() string {
 	}
 	return strings.TrimSpace(text)
 }
-func (b *Bot) commandName(message M) string {
+func (b *Bot) commandName(message M) (name string, addressedElsewhere bool) {
 	parts := strings.Fields(str(message["text"]))
 	if len(parts) == 0 || !strings.HasPrefix(parts[0], "/") {
-		return ""
+		return "", false
 	}
 	name, to, hasBot := strings.Cut(parts[0], "@")
-	if hasBot && !strings.EqualFold(to, b.username) {
-		return ""
-	}
-	return strings.ToLower(name)
+	return strings.ToLower(name), hasBot && !strings.EqualFold(to, b.username)
 }
 
 func (b *Bot) handle(update M) error {
@@ -280,7 +289,7 @@ func (b *Bot) handle(update M) error {
 		if chat == 0 {
 			chat = num(user["id"])
 		}
-		return b.verification.Admit(user, "request", chat, nil, str(req["bio"]))
+		return b.verification.Admit(user, "request", chat, nil, str(req["bio"]), num(req["date"]))
 	}
 	if event := obj(update["chat_member"]); event != nil {
 		if num(obj(event["chat"])["id"]) != b.group {
@@ -299,7 +308,7 @@ func (b *Bot) handle(update M) error {
 			return b.verification.Exempt(uid)
 		}
 		if !active(old) && active(newMember) {
-			return b.verification.Admit(user, "member", b.group, obj(event["from"]), "")
+			return b.verification.Admit(user, "member", b.group, obj(event["from"]), "", 0)
 		}
 		if active(old) && !active(newMember) {
 			return b.verification.Forget(uid)
@@ -334,7 +343,7 @@ func (b *Bot) message(msg M, private bool) error {
 	chat := num(obj(msg["chat"])["id"])
 	sender := obj(msg["from"])
 	uid := num(sender["id"])
-	name := b.commandName(msg)
+	name, addressedElsewhere := b.commandName(msg)
 	var keywordDraw lotteryRecord
 	if !private {
 		var err error
@@ -354,7 +363,7 @@ func (b *Bot) message(msg M, private bool) error {
 			return nil
 		}
 		for _, user := range list(msg["new_chat_members"]) {
-			if err := b.verification.Admit(obj(user), "member", b.group, sender, ""); err != nil {
+			if err := b.verification.Admit(obj(user), "member", b.group, sender, "", 0); err != nil {
 				return err
 			}
 		}
@@ -362,14 +371,15 @@ func (b *Bot) message(msg M, private bool) error {
 			return nil
 		}
 	}
+	if addressedElsewhere {
+		return nil
+	}
 	switch name {
 	case "/help":
-		_, err := b.send(chat, b.helpText())
-		return err
+		return b.commandReply(msg, b.helpText())
 	case "/start":
 		if !private {
-			_, err := b.send(chat, "请私聊机器人发送 /start。")
-			return err
+			return b.commandReply(msg, "请私聊机器人发送 /start。")
 		}
 		words := strings.Fields(str(msg["text"]))
 		if len(words) == 2 && uid == chat {
@@ -384,8 +394,7 @@ func (b *Bot) message(msg M, private bool) error {
 				return err
 			}
 		}
-		_, err := b.send(chat, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。\n群管理员可发送 /create 分步创建抽奖。发送 /help 查看完整说明。")
-		return err
+		return b.commandReply(msg, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。\n群管理员可发送 /create 分步创建抽奖。发送 /help 查看完整说明。")
 	}
 	if !private {
 		pending, err := b.verification.Pending(uid)
@@ -410,7 +419,6 @@ func (b *Bot) message(msg M, private bool) error {
 		if now.Sub(b.toolLast[uid]) < 3*time.Second {
 			return nil
 		}
-		b.toolLast[uid] = now
 		args := strings.Fields(str(msg["text"]))[1:]
 		query := b.exchange.Convert
 		if name == "/bin" {
@@ -420,8 +428,11 @@ func (b *Bot) message(msg M, private bool) error {
 		if err != nil {
 			text = err.Error()
 		}
-		_, err = b.send(chat, text)
-		return err
+		if err := b.commandReply(msg, text); err != nil {
+			return err
+		}
+		b.toolLast[uid] = now
+		return nil
 	case "/whitelist", "/clearwarn":
 		return b.ads.Command(msg, name)
 	case "":
@@ -445,8 +456,7 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 		return nil
 	default:
-		_, err := b.send(chat, "尚未提供这个命令，发送 /help 查看可用功能。")
-		return err
+		return b.commandReply(msg, "尚未提供这个命令，发送 /help 查看可用功能。")
 	}
 }
 

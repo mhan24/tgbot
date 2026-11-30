@@ -156,12 +156,27 @@ func TestVerificationEndpoint(t *testing.T) {
 	payload["answer"] = strconv.Itoa(answer + 1)
 	post(422)
 	payload["answer"] = strconv.Itoa(answer)
-	for key, bad := range map[string]any{"hostname": "other.example", "action": "else", "cdata": "stale", "success": 1} {
+	for key, bad := range map[string]any{"hostname": "other.example", "action": "else", "cdata": "stale", "success": false} {
 		original := cfResponse[key]
 		cfResponse[key] = bad
 		post(403)
 		cfResponse[key] = original
 	}
+	for _, code := range []string{"invalid-input-secret", "internal-error", "timeout-or-duplicate"} {
+		cfResponse["success"], cfResponse["error-codes"] = false, []string{code}
+		if code == "timeout-or-duplicate" {
+			post(403)
+		} else {
+			post(503)
+		}
+	}
+	delete(cfResponse, "error-codes")
+	cfResponse["success"] = 1
+	post(503)
+	cfResponse["success"] = true
+	cfResponse["padding"] = strings.Repeat("x", 1<<16)
+	post(503)
+	delete(cfResponse, "padding")
 	statusUpstream = 503
 	post(503)
 	statusUpstream = 200
@@ -189,6 +204,10 @@ func TestTurnstileProductionSettings(t *testing.T) {
 		}
 	}
 	cfg := verificationTestConfig()
+	cfg["TURNSTILE_SITE_KEY"] = cfg["TURNSTILE_SECRET_KEY"]
+	if err := validateTurnstile(cfg); err == nil {
+		t.Fatal("accepted identical public and private keys")
+	}
 	cfg["TURNSTILE_SITE_KEY"] = `a"><img`
 	h, err := newTurnstileHandler(cfg, nil)
 	if err != nil {

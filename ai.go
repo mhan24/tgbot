@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -179,7 +177,7 @@ func (a *AI) searchMessages(probe string, deadline time.Time) (messages []M, jud
 		judge = "🧠 未配置判定模型，默认联网"
 	} else {
 		score, ok := a.judgment("needs_web_search", probe, searchQuestion, searchCriteria, min(a.timeout, 20*time.Second, time.Until(deadline)))
-		model := html.EscapeString(clipRunes(a.TypesafeModel, 100))
+		model := clipRunes(a.TypesafeModel, 100)
 		switch {
 		case !ok:
 			judge = fmt.Sprintf("🧠 %s 判定失败，默认联网", model)
@@ -255,10 +253,8 @@ func imagePart(data []byte) M {
 	return M{"type": "image_url", "image_url": M{"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)}}
 }
 
-var markdownMarkers = regexp.MustCompile("(?m)\\*\\*|__|`{3,}[a-zA-Z]*|^[ \\t]{0,3}#{1,6}[ \\t]*")
-
 func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, error) {
-	question = strings.Join(strings.Fields(question), " ")
+	question = strings.TrimSpace(question)
 	if question == "" {
 		return nil, errors.New(aiUsage)
 	}
@@ -295,7 +291,6 @@ func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, er
 	if len(image) > 0 && part == nil {
 		answer += "\n\n⚠️ 附图为不支持的格式，本次仅按文字回答。"
 	}
-	answer = strings.TrimSpace(markdownMarkers.ReplaceAllString(answer, ""))
 	if label == "联网失败" {
 		answer += "\n\n⚠️ " + searchFailed
 	}
@@ -303,7 +298,7 @@ func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, er
 	for i := 1; i < len(parts); i++ {
 		parts[i] = fmt.Sprintf("📋 续（%d/%d）：\n%s", i, len(parts)-1, parts[i])
 	}
-	footer := []string{"🤖 " + html.EscapeString(clipRunes(model, 100))}
+	footer := []string{"🤖 " + clipRunes(model, 100)}
 	if judge != "" {
 		footer = append(footer, judge)
 	}
@@ -311,7 +306,7 @@ func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, er
 	return parts, nil
 }
 
-// Prefer a line break between messages and keep every HTML entity and UTF-16 pair intact.
+// Prefer a line break between messages and keep each UTF-16 pair intact.
 func splitAIAnswer(text string, limit int) []string {
 	var parts []string
 	var current strings.Builder
@@ -322,8 +317,7 @@ func splitAIAnswer(text string, limit int) []string {
 		units = 0
 	}
 	for i, line := range strings.Split(text, "\n") {
-		escaped := html.EscapeString(line)
-		length := len(utf16.Encode([]rune(escaped)))
+		length := len(utf16.Encode([]rune(line)))
 		if i > 0 {
 			if units > 0 && units+1+length > limit {
 				flush()
@@ -333,17 +327,16 @@ func splitAIAnswer(text string, limit int) []string {
 			}
 		}
 		if units+length <= limit {
-			current.WriteString(escaped)
+			current.WriteString(line)
 			units += length
 			continue
 		}
 		for _, r := range line {
-			entity := html.EscapeString(string(r))
-			n := len(utf16.Encode([]rune(entity)))
+			n := utf16.RuneLen(r)
 			if units > 0 && units+n > limit {
 				flush()
 			}
-			current.WriteString(entity)
+			current.WriteRune(r)
 			units += n
 		}
 	}

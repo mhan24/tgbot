@@ -167,11 +167,11 @@ func TestAdCommandsRequireOneTarget(t *testing.T) {
 	f := makeVerificationFixture(t)
 	msg := M{"chat": M{"id": f.v.b.group}, "reply_to_message": M{"from": M{"id": 99}}}
 	f.exec("INSERT INTO ad_warnings VALUES(99,2,0)")
-	if err := f.v.b.ads.clear(f.v.b.group, 1, msg, []string{"99", "100"}); err != nil {
+	if err := f.v.b.ads.clear(1, msg, []string{"99", "100"}); err != nil {
 		t.Fatal(err)
 	}
 	msg["chat"] = M{"id": 1}
-	if err := f.v.b.ads.clear(1, 1, msg, nil); err != nil {
+	if err := f.v.b.ads.clear(1, msg, nil); err != nil {
 		t.Fatal(err)
 	}
 	var count int
@@ -244,6 +244,47 @@ func TestAdRecoveryRespectsExemptions(t *testing.T) {
 			t.Fatalf("attempted removal of %s member: %v", status, err)
 		}
 		f.exec("DELETE FROM ad_whitelist WHERE uid=2")
+	}
+	f.exec("INSERT INTO ad_warnings VALUES(2,3,0)")
+	f.api.errors["getChatMember"] = &APIError{Code: 400, Description: "Bad Request: user not found"}
+	if err := f.v.b.ads.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM ad_warnings WHERE uid=2)").Scan(&pending); err != nil || pending {
+		t.Fatal("scheduled another removal for a missing user", err)
+	}
+}
+
+func TestPendingAdNoticeFailureDoesNotDelayRemoval(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.v.b.ai.typesafeKey = "test"
+	f.exec("INSERT INTO ad_pending_checks VALUES(?,1,2,'A','ad',1,0)", f.v.b.group)
+	f.exec("INSERT INTO ad_warnings VALUES(3,3,0)")
+	f.api.errors["sendMessage"] = &APIError{Code: 429, RetryAfter: 120}
+	if err := f.v.b.ads.Drain(); err == nil || len(f.api.requests["unbanChatMember"]) != 1 {
+		t.Fatal("failed notice blocked an independent removal", err)
+	}
+}
+
+func TestAdManagementRepliesInCommandTopic(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.api.groupStatus = "administrator"
+	msg := M{"chat": M{"id": f.v.b.group}, "from": M{"id": 1}, "message_thread_id": 27, "is_topic_message": true}
+	for _, command := range []string{"/whitelist add 2", "/whitelist list", "/clearwarn 2", "/whitelist remove 2"} {
+		msg["text"] = command
+		if err := f.v.b.ads.Command(msg, strings.Fields(command)[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cards := f.api.requests["sendMessage"]
+	if len(cards) != 4 {
+		t.Fatal("missing command replies")
+	}
+	for _, card := range cards {
+		if num(card["message_thread_id"]) != 27 {
+			t.Fatal("ad management reply left its topic")
+		}
 	}
 }
 

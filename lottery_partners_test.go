@@ -21,6 +21,66 @@ type partnerMock struct {
 	edits          map[int64][]M
 }
 
+type limitedPreviewAPI struct {
+	Telegram
+	edits int
+}
+
+func (a *limitedPreviewAPI) Call(method string, p M) (any, error) {
+	if method == "editMessageText" && num(p["chat_id"]) == 1 {
+		a.edits++
+		if a.edits == 1 {
+			return nil, &APIError{Code: 429, RetryAfter: 900}
+		}
+	}
+	return a.Telegram.Call(method, p)
+}
+
+func TestPartnerPreviewWaitDoesNotDelayOtherDraws(t *testing.T) {
+	f := newLotteryChatTest(t)
+	owner := makeTargetOwnerMock(f)
+	a := &limitedPreviewAPI{Telegram: owner}
+	f.b.api = a
+	first := makePartnerLottery(t, f, []int64{owner.channel}, 121, "")
+	second := makePartnerLottery(t, f, []int64{owner.group}, 131, "")
+	deliver := func(draw lotteryRecord) {
+		t.Helper()
+		if err := f.b.deliverConfirmedDraft(M{"id": "publish"}, lotteryDraft{Chat: 1, Prompt: draw.Source + 1}, draw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver(first)
+	f.start()
+	f.b.api = a
+	deliver(first)
+	deliver(second)
+	independent, err := f.b.lotteries.Create(f.b.group, 1, 140, "礼物", 1, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.lotteries.SetCard(f.b.group, independent.ID, 141); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	got, err := f.b.lotteries.Get(f.b.group, independent.ID)
+	if err != nil || got.State != "drawn" || a.edits != 1 {
+		t.Fatal("preview flood wait was lost or delayed an unrelated draw", got.State, a.edits, err)
+	}
+	var until int64
+	if err := f.b.db.QueryRow("SELECT retry_at FROM lottery_card_limits WHERE chat=1").Scan(&until); err != nil || until < time.Now().Unix()+895 {
+		t.Fatal("missing Telegram retry_after", until, err)
+	}
+	if _, err := f.b.db.Exec("UPDATE lottery_card_limits SET retry_at=0 WHERE chat=1"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	deliver(first)
+	f.tick()
+	if a.edits != 3 {
+		t.Fatal("each pending preview should be updated once", a.edits)
+	}
+}
+
 func (a *partnerMock) Call(method string, p M) (any, error) {
 	chat := num(p["chat_id"])
 	switch method {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -47,6 +48,9 @@ func validateTurnstile(cfg map[string]string) error {
 		if err != nil || port < 1 || port > 65535 {
 			return errors.New("invalid Turnstile URL port")
 		}
+	}
+	if cfg["TURNSTILE_SITE_KEY"] == cfg["TURNSTILE_SECRET_KEY"] {
+		return errors.New("请分别填写 Turnstile 站点密钥和私钥，两者不能相同")
 	}
 	for _, key := range []string{cfg["TURNSTILE_SITE_KEY"], cfg["TURNSTILE_SECRET_KEY"]} {
 		if testTurnstileKey.MatchString(key) {
@@ -242,12 +246,26 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 		return 503, "message", "暂时无法连接 Cloudflare，请稍后重试。"
 	}
 	defer resp.Body.Close()
-	var result map[string]any
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if err != nil || resp.StatusCode/100 != 2 || json.Unmarshal(body, &result) != nil {
+	var result struct {
+		Success                 *bool `json:"success"`
+		Hostname, Action, Cdata string
+		Codes                   []string `json:"error-codes"`
+	}
+	const maxResponse = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(body) > maxResponse || resp.StatusCode/100 != 2 || json.Unmarshal(body, &result) != nil || result.Success == nil {
 		return 503, "message", "暂时无法连接 Cloudflare，请稍后重试。"
 	}
-	if result["success"] != true || result["hostname"] != h.host || result["action"] != "group_join" || result["cdata"] != challenge {
+	if !*result.Success {
+		for _, code := range result.Codes {
+			switch code {
+			case "internal-error", "missing-input-secret", "invalid-input-secret", "bad-request":
+				log.Printf("Turnstile siteverify: %s", code)
+				return 503, "message", "人机验证服务暂时不可用，请稍后重试。"
+			}
+		}
+	}
+	if !*result.Success || result.Hostname != h.host || result.Action != "group_join" || result.Cdata != challenge {
 		return 403, "message", "Cloudflare 验证未通过，请重新验证。"
 	}
 	value, _ := strconv.Atoi(answer)

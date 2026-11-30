@@ -139,7 +139,11 @@ func TestLotteryAnnouncementDeliveryRecovery(t *testing.T) {
 	if err := f.b.db.QueryRow("SELECT max(flood_until) FROM lottery_announcements").Scan(&until); err != nil || until < time.Now().Unix()+595 {
 		t.Fatal("lost retry_after", until, err)
 	}
-	if _, err := f.b.db.Exec("UPDATE lottery_announcements SET flood_until=0,retry_at=0"); err != nil {
+	var roomUntil int64
+	if err := f.b.db.QueryRow("SELECT retry_at FROM lottery_card_limits WHERE chat=?", num(api.posts[0]["chat_id"])).Scan(&roomUntil); err != nil || roomUntil != until {
+		t.Fatal("the result's flood wait did not reach other deliveries to its room", roomUntil, err)
+	}
+	if _, err := f.b.db.Exec("UPDATE lottery_announcements SET flood_until=0,retry_at=0; UPDATE lottery_card_limits SET retry_at=0"); err != nil {
 		t.Fatal(err)
 	}
 	api.send = func(p M) (any, error) {

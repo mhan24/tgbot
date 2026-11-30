@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -331,4 +332,113 @@ func TestSQLiteBusyDoesNotAbandonAdmission(t *testing.T) {
 	if err := f.v.b.checkpoint(update, 0); err != nil || f.row(42) == nil || len(f.api.requests["sendMessage"]) != 1 {
 		t.Fatal("admission did not recover", err)
 	}
+}
+
+func TestCommandRepliesStayInTopic(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	for i, command := range []string{"/help@BOT", "/bin", "/rate", "/points", "/winlist", "/create", "/clearwarn", "/start", "/unknown"} {
+		msg := M{"chat": M{"id": b.group, "type": "supergroup"}, "from": M{"id": 100 + i},
+			"text": command, "is_topic_message": true, "message_thread_id": 78}
+		sent := len(f.api.requests["sendMessage"])
+		if err := b.handle(M{"message": msg}); err != nil {
+			t.Fatal(command, err)
+		}
+		replies := f.api.requests["sendMessage"][sent:]
+		if len(replies) != 1 || num(replies[0]["message_thread_id"]) != 78 {
+			t.Fatalf("%s: replies sent outside original topic: %v", command, replies)
+		}
+	}
+	msg := M{"chat": M{"id": b.group, "type": "supergroup"}, "from": M{"id": 42}, "text": "/help", "message_thread_id": 23}
+	if err := b.handle(M{"message": msg}); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.api.requests["sendMessage"]
+	if calls[len(calls)-1]["message_thread_id"] != nil {
+		t.Fatal("thread ID of an ordinary reply used as a forum topic")
+	}
+}
+
+func TestForeignCommandLeavesDraftAndActivityAlone(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	f.exec("INSERT INTO lottery_drafts(chat,owner,source,prompt) VALUES(42,42,1,2),(?,42,1,2)", b.group)
+	for _, chat := range []M{{"id": 42, "type": "private"}, {"id": b.group, "type": "supergroup"}} {
+		msg := M{"chat": chat, "from": M{"id": 42}, "message_id": 3, "text": "/start@ElsewhereBot",
+			"reply_to_message": M{"message_id": 2, "from": M{"id": b.botID}}}
+		if err := b.handle(M{"message": msg}); err != nil {
+			t.Fatal(err)
+		}
+		draft, err := b.lotteries.Draft(num(chat["id"]), 42)
+		if err != nil || draft.Step != "prize" || draft.Prize != "" {
+			t.Fatal("command for another bot changed draft", draft.Step, err)
+		}
+	}
+	if len(f.api.requests["sendMessage"]) != 0 {
+		t.Fatal("answered a command addressed to another bot")
+	}
+}
+
+func TestFailedToolReplyCanBeRedelivered(t *testing.T) {
+	f := makeVerificationFixture(t)
+	u := M{"update_id": 501, "message": M{"chat": M{"type": "private", "id": 42}, "from": M{"id": 42}, "text": "/bin"}}
+	f.api.errors["sendMessage"] = &APIError{Code: 429, RetryAfter: 1}
+	if err := f.v.b.checkpoint(u, 0); err == nil {
+		t.Fatal("acknowledged an undelivered reply")
+	}
+	delete(f.api.errors, "sendMessage")
+	if err := f.v.b.checkpoint(u, 0); err != nil || len(f.api.requests["sendMessage"]) != 2 {
+		t.Fatal("local command cooldown swallowed the retry", err)
+	}
+}
+
+type slowBatchTelegram struct {
+	*verificationTelegram
+	updates []any
+	onSend  func()
+}
+
+func (a *slowBatchTelegram) CallContext(ctx context.Context, _ string, p M) (any, error) {
+	if num(p["offset"]) == 0 {
+		return a.updates, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (a *slowBatchTelegram) Call(method string, p M) (any, error) {
+	if method == "sendMessage" {
+		a.onSend()
+	}
+	return a.verificationTelegram.Call(method, p)
+}
+
+func TestMaintenanceRunsBetweenSlowUpdates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := makeVerificationFixture(t)
+		b := f.v.b
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		mock := &slowBatchTelegram{verificationTelegram: f.api}
+		for id := 1; id <= 2; id++ {
+			mock.updates = append(mock.updates, M{"update_id": id, "message": M{"chat": M{"type": "private", "id": 42}, "from": M{"id": 42}, "text": "/help", "date": time.Now().Add(time.Minute).Unix()}})
+		}
+		b.api = mock
+		mock.onSend = func() {
+			if len(f.api.requests["sendMessage"]) == 0 {
+				f.exec("INSERT INTO audit(at) VALUES(0)")
+				delete(b.maintenanceAt, "audit")
+				time.Sleep(1100 * time.Millisecond)
+				return
+			}
+			var stale int
+			if err := f.db.QueryRow("SELECT count(*) FROM audit WHERE at=0").Scan(&stale); err != nil || stale != 0 {
+				t.Errorf("overdue maintenance still waiting for end of batch: %d, %v", stale, err)
+			}
+			cancel()
+		}
+		if err := b.poll(ctx); err != nil || len(f.api.requests["sendMessage"]) != 2 {
+			t.Fatal("batch incomplete", err)
+		}
+	})
 }

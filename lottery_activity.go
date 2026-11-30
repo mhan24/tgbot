@@ -134,7 +134,7 @@ func (b *Bot) lotteryPoints(msg M) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	return b.lotteryReply(chat, fmt.Sprintf("你的发言积分：累计 %d 分，可用 %d 分。每条有效群发言积 1 分，同一人每 30 秒最多计一次。", earned, balance))
+	return b.commandReply(msg, fmt.Sprintf("你的发言积分：累计 %d 分，可用 %d 分。每条有效群发言积 1 分，同一人每 30 秒最多计一次。", earned, balance))
 }
 
 func (s *lotteryStore) boost(r lotteryRecord, uid int64, receipt string, now int64) (string, error) {

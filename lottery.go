@@ -29,15 +29,15 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 		if err != nil {
 			var apiErr *APIError
 			if errors.As(err, &apiErr) && apiErr.Permanent() {
-				return b.lotteryReply(chat, "无法确认你的群成员身份，请在目标群中使用此命令。")
+				return b.commandReply(msg, "无法确认你的群成员身份，请在目标群中使用此命令。")
 			}
 			return err
 		}
 		if command != "/winlist" && !isAdmin(member) {
-			return b.lotteryReply(chat, "只有群主或管理员可以发起和取消抽奖。")
+			return b.commandReply(msg, "只有群主或管理员可以发起和取消抽奖。")
 		}
 		if !active(member) {
-			return b.lotteryReply(chat, "请加入本群后再查询抽奖。")
+			return b.commandReply(msg, "请加入本群后再查询抽奖。")
 		}
 		if private && command == "/winlist" {
 			pending, err := b.verification.Pending(uid)
@@ -45,7 +45,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 				return err
 			}
 			if pending {
-				return b.lotteryReply(chat, "请先完成入群验证。")
+				return b.commandReply(msg, "请先完成入群验证。")
 			}
 		}
 	}
@@ -62,7 +62,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 			if err := b.lotteries.CancelDraft(d); err != nil {
 				return err
 			}
-			return b.lotteryReply(chat, "已放弃抽奖草稿。")
+			return b.commandReply(msg, "已放弃抽奖草稿。")
 		}
 	}
 
@@ -72,7 +72,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	case len(args) == 1:
 		id, parseErr := strconv.ParseInt(strings.TrimPrefix(args[0], "#"), 10, 64)
 		if parseErr != nil || id <= 0 {
-			return b.lotteryReply(chat, "请填写抽奖卡片上的数字编号。")
+			return b.commandReply(msg, "请填写抽奖卡片上的数字编号。")
 		}
 		r, err = b.lotteries.Get(b.group, id)
 	case len(args) == 0 && !private && msg["reply_to_message"] != nil:
@@ -80,10 +80,10 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	case len(args) == 0 && command == "/winlist":
 		r, err = b.lotteries.Latest(b.group)
 	default:
-		return b.lotteryReply(chat, "用 /winlist 编号 查询，或用 /cancel 编号 取消。")
+		return b.commandReply(msg, "用 /winlist 编号 查询，或用 /cancel 编号 取消。")
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return b.lotteryReply(chat, "没有找到这场抽奖，请核对卡片上的编号。")
+		return b.commandReply(msg, "没有找到这场抽奖，请核对卡片上的编号。")
 	}
 	if err != nil {
 		return err
@@ -95,7 +95,7 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 			return err
 		}
 		if lotteryDue(r, now) {
-			return b.lotteryReply(chat, lotteryAvatarChecking)
+			return b.commandReply(msg, lotteryAvatarChecking)
 		}
 		if command == "/cancel" {
 			if err := b.publishLottery(r); err != nil {
@@ -104,12 +104,15 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 		}
 	}
 	if command == "/winlist" {
-		return b.lotteryReply(chat, lotteryText(r))
+		if r.State == "open" && !r.Awaiting && r.Card == 0 {
+			return b.commandReply(msg, fmt.Sprintf("抽奖 #%d 的报名卡待发布，发出后开放报名。", r.ID))
+		}
+		return b.commandReply(msg, lotteryText(r))
 	}
 	if r.State == "drawn" {
-		return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已开奖，可用 /winlist %d 查看。", r.ID, r.ID))
+		return b.commandReply(msg, fmt.Sprintf("抽奖 #%d 已开奖，可用 /winlist %d 查看。", r.ID, r.ID))
 	}
-	return b.lotteryReply(chat, fmt.Sprintf("抽奖 #%d 已取消。", r.ID))
+	return b.commandReply(msg, fmt.Sprintf("抽奖 #%d 已取消。", r.ID))
 }
 
 func (b *Bot) createLottery(msg M, chat int64, args []string) error {
@@ -120,7 +123,7 @@ func (b *Bot) createLottery(msg M, chat int64, args []string) error {
 		var err error
 		prize, slots, _, target, err = parseLottery(args, time.Now())
 		if err != nil {
-			return b.lotteryReply(chat, err.Error())
+			return b.commandReply(msg, err.Error())
 		}
 	}
 	d, err := b.lotteries.StartDraft(chat, num(obj(msg["from"])["id"]), num(msg["message_id"]))

@@ -63,11 +63,17 @@ func TestDrawQueuesOnlyItsPublishedRooms(t *testing.T) {
 	if _, err = s.claimAnnouncement(home, 1399); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("restarting or replacing a card lost Telegram's flood wait", err)
 	}
-	b, err := s.claimAnnouncement(home, 1400)
+	if err := s.delayCards(-22, 1420); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.claimAnnouncement(home, 1400); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("result announcement bypassed a room's existing card flood wait", err)
+	}
+	b, err := s.claimAnnouncement(home, 1420)
 	if err != nil || b.Chat != -22 || b.Card != 302 {
 		t.Fatal("expected only the channel's original result card", b, err)
 	}
-	if _, err = s.claimAnnouncement(home, 1400); !errors.Is(err, sql.ErrNoRows) {
+	if _, err = s.claimAnnouncement(home, 1420); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("overlapping claims", err)
 	}
 	if err = s.finishAnnouncement(b, 304, 0); err != nil {

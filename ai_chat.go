@@ -169,12 +169,20 @@ func (c *ChatAI) MentionQuestion(message M) (string, bool) {
 	last := 0
 	for _, s := range spans {
 		if s[0] > last {
-			out.WriteString(text[last:s[0]])
+			prefix := text[last:s[0]]
+			if strings.HasPrefix(text[s[1]:], " ") {
+				prefix = strings.TrimRight(prefix, " ")
+			}
+			out.WriteString(prefix)
 		}
 		last = max(last, s[1])
 	}
 	out.WriteString(text[last:])
-	return strings.Trim(strings.Join(strings.Fields(out.String()), " "), " ，。,:：!！?？~～"), true
+	question := strings.TrimSpace(out.String())
+	if strings.Trim(question, " ，。,:：!！?？~～") == "" {
+		return "", true
+	}
+	return question, true
 }
 
 func (c *ChatAI) call(method string, p M) (any, error) {
@@ -270,12 +278,9 @@ func (c *ChatAI) admit(uid int64) string {
 func (c *ChatAI) Reply(message M, question string) error {
 	chat, id := num(obj(message["chat"])["id"]), num(message["message_id"])
 	uid := num(obj(message["from"])["id"])
-	reply := M{}
+	reply := topicParams(message)
 	if id != 0 {
 		reply["reply_parameters"] = M{"message_id": id, "allow_sending_without_reply": true}
-	}
-	if thread := num(message["message_thread_id"]); thread != 0 {
-		reply["message_thread_id"] = thread
 	}
 	refusal := ""
 	switch {
@@ -328,7 +333,7 @@ func (c *ChatAI) Reply(message M, question string) error {
 			parts = []string{"⚠️ " + err.Error()}
 		}
 		for _, part := range parts {
-			reply["chat_id"], reply["text"], reply["parse_mode"] = chat, part, "HTML"
+			reply["chat_id"], reply["text"] = chat, part
 			if err := c.sendAnswer(reply); err != nil {
 				if c.b.ai.ctx.Err() != nil {
 					return

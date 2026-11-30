@@ -216,6 +216,10 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "&lt;B&gt;X&lt;/B&gt;") {
 		t.Fatal(err)
 	}
+	_, err = service.Convert([]string{"USD", strings.Repeat("X", 4086)})
+	if err == nil || !strings.Contains(err.Error(), "暂不支持币种") || len(err.Error()) > 4096 {
+		t.Fatal("overlong currency code produced an unsendable error message")
+	}
 	for _, a := range []string{"0e2", "-2", "1,25", ",010", "1.2,3", "1_00", "1,234_567", "1.123456789", "9999999999999999", ""} {
 		if _, err := service.Convert([]string{a, "USD", "CNY"}); err == nil {
 			t.Fatal("accepted", a)
@@ -252,6 +256,8 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 		switch r.URL.Path {
 		case "/45717360":
 			fmt.Fprint(w, `{"scheme":"visa","brand":"PLATINUM BUSINESS","type":"debit","prepaid":true,"country":{"name":"Taiwan (Province of China)","emoji":"🇹🇼","alpha2":"TW","currency":"TWD"},"bank":{"name":"<b>","url":"https://example.org","phone":"123"}}`)
+		case "/654321":
+			fmt.Fprint(w, `{"scheme":null,"bank":{"name":"Example Bank"}}`)
 		case "/123456":
 			w.WriteHeader(404)
 		default:
@@ -287,6 +293,12 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 			t.Errorf("missing %s: %s", s, text)
 		}
 	}
+	for i := 0; i < 2; i++ {
+		text, err := b.Query([]string{"654321"})
+		if err != nil || !strings.Contains(text, "品牌：未知") || !strings.Contains(text, "Example Bank") || calls != 2 {
+			t.Fatalf("partial BIN response: calls=%d text=%q err=%v", calls, text, err)
+		}
+	}
 	for _, tc := range []struct{ bin, has string }{{"123456", "未收录"}, {"333333", "限流"}, {"444444", "暂时不可用"}} {
 		_, err := b.Query([]string{tc.bin})
 		if err == nil || !strings.Contains(err.Error(), tc.has) {
@@ -294,7 +306,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 		}
 	}
 	got, err := b.Query([]string{"45717360"})
-	if err != nil || got != text || calls != 3 || time.Until(b.failedUntil) < 9*time.Minute {
+	if err != nil || got != text || calls != 4 || time.Until(b.failedUntil) < 9*time.Minute {
 		t.Fatal(calls, err)
 	}
 	if _, err := db.Exec("UPDATE bin_cache SET fetched=0"); err != nil {

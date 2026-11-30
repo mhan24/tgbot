@@ -12,6 +12,7 @@ import (
 type verificationTelegram struct {
 	requests                        map[string][]M
 	errors                          map[string]error
+	groupLookupErr                  error
 	groupStatus, channelStatus, bio string
 }
 
@@ -26,6 +27,9 @@ func (v *verificationTelegram) Call(method string, p M) (any, error) {
 	case "getChatMember":
 		if num(p["chat_id"]) == -1002 {
 			return M{"status": v.channelStatus, "is_member": v.channelStatus == "restricted"}, nil
+		}
+		if v.groupLookupErr != nil {
+			return nil, v.groupLookupErr
 		}
 		return M{"status": v.groupStatus, "is_member": v.groupStatus == "restricted"}, nil
 	case "getChat":
@@ -68,7 +72,7 @@ func (f *verifyFixture) admit(uid int64, kind, bio string) *verificationRow {
 	if kind == "member" {
 		chat = f.v.b.group
 	}
-	if err := f.v.Admit(M{"id": uid, "first_name": "A"}, kind, chat, nil, bio); err != nil {
+	if err := f.v.Admit(M{"id": uid, "first_name": "A"}, kind, chat, nil, bio, 0); err != nil {
 		f.t.Fatal(err)
 	}
 	return f.row(uid)
@@ -251,7 +255,7 @@ func TestAdmissionReturnRequestRetriesCurrentMembership(t *testing.T) {
 			f.complete(first, 410)
 			f.api.errors["approveChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 120}
 			r := f.admit(2, "request", "")
-			if r == nil || r.kind != "request" || r.approved || r.approveAttempts != 1 || r.retryAt < time.Now().Unix()+119 {
+			if r == nil || r.kind != "request" || r.approved || r.approveAttempts != 0 || r.retryAt < time.Now().Unix()+119 {
 				t.Fatalf("renewed request did not retain Telegram's delay: %+v", r)
 			}
 			attempts := len(f.api.requests["approveChatJoinRequest"])
@@ -270,6 +274,70 @@ func TestAdmissionReturnRequestRetriesCurrentMembership(t *testing.T) {
 	}
 }
 
+func TestVerificationSurvivesRepeatedFloodLimits(t *testing.T) {
+	for _, kind := range []string{"member", "request"} {
+		t.Run(kind, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			limited := &APIError{Code: 429, RetryAfter: 600}
+			f.api.errors["sendMessage"] = limited
+			r := f.admit(2, kind, "")
+			for i := 0; i < deliveryAttempts+1; i++ {
+				f.exec("UPDATE verification SET expires=unixepoch()-10,retry_at=0")
+				f.tick()
+				if next := f.admit(2, kind, ""); next == nil || next.nonce != r.nonce || next.sent || next.retryAt < time.Now().Unix()+599 {
+					t.Fatal("rate-limited delivery replaced or expired the challenge")
+				}
+			}
+			delete(f.api.errors, "sendMessage")
+			f.exec("UPDATE verification SET retry_at=0")
+			f.tick()
+			r = f.row(2)
+			if !r.sent || r.expires < time.Now().Unix()+int64(f.v.b.verifySeconds)-1 {
+				t.Fatal("missing full verification period after delivery")
+			}
+			method := "approveChatJoinRequest"
+			f.api.groupStatus = "left"
+			if kind == "member" {
+				method = "restrictChatMember"
+				f.api.groupStatus = "restricted"
+			}
+			f.api.errors[method] = limited
+			f.complete(r, 200)
+			for i := 0; i < permissionAttempts+1; i++ {
+				f.exec("UPDATE verification SET retry_at=0")
+				f.tick()
+			}
+			if next := f.row(2); next.approveAttempts != 0 || next.restoreAttempts != 0 || next.retryAt < time.Now().Unix()+599 {
+				t.Fatal("rate limit consumed permission failure budget")
+			}
+			delete(f.api.errors, method)
+			f.exec("UPDATE verification SET retry_at=0")
+			f.tick()
+			if next := f.row(2); !next.approved && !next.restored {
+				t.Fatal("permission work was abandoned")
+			}
+		})
+	}
+}
+
+func TestDeferredMemberActionsRespectCurrentMembership(t *testing.T) {
+	for _, status := range []string{"administrator", "kicked"} {
+		t.Run(status, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			for i, state := range []string{"challenge", "reject_bot", "reject_ad_profile"} {
+				uid := int64(i + 2)
+				f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state,finish_attempts) VALUES(?,?,'member','old',unixepoch()+30,?,?)", uid, f.v.b.group, state, i)
+			}
+			f.exec("INSERT INTO ad_whitelist VALUES(4,'A',1,0)")
+			f.api.groupStatus = status
+			f.tick()
+			if f.row(2) != nil || f.row(3) != nil || f.row(4) != nil || len(f.api.requests["restrictChatMember"])+len(f.api.requests["banChatMember"])+len(f.api.requests["sendMessage"]) != 0 {
+				t.Fatal("delayed verification acted on a promoted or departed member")
+			}
+		})
+	}
+}
+
 func TestAdmissionNewRequestAfterUnobservedDeparture(t *testing.T) {
 	f := makeVerificationFixture(t)
 	r := f.admit(2, "request", "")
@@ -281,6 +349,10 @@ func TestAdmissionNewRequestAfterUnobservedDeparture(t *testing.T) {
 	f.api.groupStatus = "left"
 	if r = f.admit(2, "request", ""); !r.approved || len(f.api.requests["approveChatJoinRequest"]) != 2 {
 		t.Fatal("older approval masked a new application")
+	}
+	f.api.groupLookupErr = &APIError{Code: 400, Description: "Bad Request: user not found"}
+	if r = f.admit(2, "request", ""); !r.approved || len(f.api.requests["approveChatJoinRequest"]) != 3 {
+		t.Fatal("missing group member lost the new application")
 	}
 }
 
@@ -363,15 +435,29 @@ func TestApprovalCanRecoverLostTelegramReceipt(t *testing.T) {
 	}
 }
 
+func TestUnknownGroupMemberCanCompletePendingRequest(t *testing.T) {
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "request", "")
+	f.api.errors["approveChatJoinRequest"] = &APIError{Code: 500}
+	f.complete(r, 200)
+	delete(f.api.errors, "approveChatJoinRequest")
+	f.api.groupLookupErr = &APIError{Code: 400, Description: "Bad Request: user not found"}
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if !f.row(2).approved || len(f.api.requests["approveChatJoinRequest"]) != 2 {
+		t.Fatal("pending approval required existing group membership")
+	}
+}
+
 func TestAdminBotInviteRetiresFailedBan(t *testing.T) {
 	f := makeVerificationFixture(t)
 	bot := M{"id": 8, "is_bot": true}
 	f.api.errors["banChatMember"] = &APIError{Code: 429, RetryAfter: 60}
-	if err := f.v.Admit(bot, "member", f.v.b.group, nil, ""); err != nil || f.row(8) == nil {
+	if err := f.v.Admit(bot, "member", f.v.b.group, nil, "", 0); err != nil || f.row(8) == nil {
 		t.Fatal("ban retry missing", err)
 	}
 	f.api.groupStatus = "creator"
-	if err := f.v.Admit(bot, "member", f.v.b.group, M{"id": 42}, ""); err != nil {
+	if err := f.v.Admit(bot, "member", f.v.b.group, M{"id": 42}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	f.exec("UPDATE verification SET retry_at=0")
@@ -403,6 +489,49 @@ func TestAdmissionProfileRejectionRetries(t *testing.T) {
 	}
 }
 
+func TestApplicationReplaysPreservePendingConclusion(t *testing.T) {
+	for _, bio := range []string{"", "t.me/sooo?start=a_123"} {
+		f := makeVerificationFixture(t)
+		user := M{"id": 2}
+		admit := func(date int64, bio string) *verificationRow {
+			t.Helper()
+			if err := f.v.Admit(user, "request", 2, nil, bio, date); err != nil {
+				t.Fatal(err)
+			}
+			return f.row(2)
+		}
+		f.api.errors["declineChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 120}
+		r := admit(1000, bio)
+		if bio == "" {
+			f.exec("UPDATE verification SET expires=unixepoch()-1")
+			admit(1000, "")
+			r = f.row(2)
+		}
+		sent := len(f.api.requests["sendMessage"])
+		if next := admit(1000, ""); r.finishAttempts != 1 || next.nonce != r.nonce || next.state != r.state || next.retryAt != r.retryAt || len(f.api.requests["sendMessage"]) != sent || len(f.api.requests["declineChatJoinRequest"]) != 1 {
+			t.Fatal("replayed application replaced its outstanding decision")
+		}
+		if next := admit(1001, ""); next.state != "challenge" || next.nonce == r.nonce || next.updated != 1001 || !next.sent {
+			t.Fatal("new application inherited an obsolete rejection")
+		}
+	}
+}
+
+func TestRejectedApplicantJoiningGroupKeepsModeration(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.api.errors["declineChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 120}
+	r := f.admit(2, "request", "t.me/sooo?start=a_123")
+	next := f.admit(2, "member", "")
+	if next.kind != "member" || next.state != "reject_ad_profile" || next.retryAt != r.retryAt || next.chat != f.v.b.group || len(f.api.requests["sendMessage"]) != 0 {
+		t.Fatal("member join discarded the pending profile rejection")
+	}
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if f.row(2) != nil || len(f.api.requests["unbanChatMember"]) != 1 || len(f.api.requests["declineChatJoinRequest"]) != 1 {
+		t.Fatal("did not finish the rejection in the group")
+	}
+}
+
 func TestAdmissionDoesNotUndoModeratorBanOrBanOnLookupError(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.admit(2, "member", "")
@@ -413,17 +542,46 @@ func TestAdmissionDoesNotUndoModeratorBanOrBanOnLookupError(t *testing.T) {
 		t.Fatal("timeout should leave the moderator's ban in place")
 	}
 	f.api.errors["getChatMember"] = &APIError{Code: 500}
-	err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, "")
+	err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, "", 0)
 	if err == nil || len(f.api.requests["banChatMember"]) != 0 {
 		t.Fatal("failed inviter lookup treated as permission to ban")
 	}
 	delete(f.api.errors, "getChatMember")
 	f.api.groupStatus = "administrator"
-	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, ""); err != nil || len(f.api.requests["banChatMember"]) != 0 {
+	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, "", 0); err != nil || len(f.api.requests["banChatMember"]) != 0 {
 		t.Fatal("administrator-invited bot was banned", err)
 	}
-	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, nil, ""); err != nil || len(f.api.requests["banChatMember"]) != 1 {
+	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, nil, "", 0); err != nil || len(f.api.requests["banChatMember"]) != 1 {
 		t.Fatal("unauthorized bot was not banned", err)
+	}
+}
+
+func TestUnfinishedVerificationConclusionsRecover(t *testing.T) {
+	for _, state := range []string{"challenge", "reject_ad_profile", "reject_bot"} {
+		t.Run(state, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state,finish_attempts,card) VALUES(2,2,'request','old',0,?,?,99)", state, conclusionAttempts-1)
+			if pending, err := f.v.Pending(2); err != nil || !pending {
+				t.Fatalf("unchecked user can use member features: %v", err)
+			}
+			f.api.errors["declineChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 7200}
+			f.tick()
+			if r := f.row(2); r == nil || r.finishAttempts != conclusionAttempts || r.retryAt < time.Now().Unix()+7199 {
+				t.Fatal("did not preserve Telegram's retry deadline")
+			}
+			f.api.errors["declineChatJoinRequest"] = &APIError{Code: 403}
+			f.exec("UPDATE verification SET retry_at=0")
+			f.tick()
+			if r := f.row(2); r == nil || r.finishAttempts != conclusionAttempts+1 || r.retryAt < time.Now().Unix()+3599 {
+				t.Fatal("exhausted conclusion was stalled or retried too soon")
+			}
+			delete(f.api.errors, "declineChatJoinRequest")
+			f.exec("UPDATE verification SET retry_at=0")
+			f.tick()
+			if f.row(2) != nil || len(f.api.requests["declineChatJoinRequest"]) != 3 || len(f.api.requests["editMessageText"]) != 0 {
+				t.Fatal("did not finish deferred conclusion cleanly")
+			}
+		})
 	}
 }
 
