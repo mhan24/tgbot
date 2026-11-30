@@ -92,6 +92,9 @@ func runCLI(path string, args []string) error {
 		return updateCommands(NewTelegram(cfg["TELEGRAM_BOT_TOKEN"]), group)
 	}
 	if mode == "--check" {
+		if err := checkVerificationSchema(db); err != nil {
+			return err
+		}
 		b, err := configuredBot(db, cfg, nil)
 		if err != nil {
 			return err
