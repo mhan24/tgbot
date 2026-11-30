@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS lottery_announcements (
 );
 CREATE INDEX IF NOT EXISTS lottery_announcement_due ON lottery_announcements(retry_at) WHERE message=0 AND card>0;
 CREATE INDEX IF NOT EXISTS lottery_announcement_flood ON lottery_announcements(flood_until) WHERE flood_until>0;
+CREATE TRIGGER IF NOT EXISTS lottery_announcement_flood_room AFTER UPDATE OF flood_until ON lottery_announcements
+WHEN NEW.flood_until>OLD.flood_until
+BEGIN
+	INSERT INTO lottery_card_limits(chat,retry_at) VALUES(NEW.chat,NEW.flood_until)
+		ON CONFLICT(chat) DO UPDATE SET retry_at=max(retry_at,excluded.retry_at);
+END;
 CREATE TRIGGER IF NOT EXISTS lottery_queue_announcements AFTER UPDATE OF state ON lotteries
 WHEN OLD.state='open' AND NEW.state='drawn'
 BEGIN
@@ -48,9 +54,10 @@ func (s *lotteryStore) claimAnnouncement(group, now int64) (lotteryAnnouncement,
 	err := s.db.QueryRow(`UPDATE lottery_announcements SET retry_at=? WHERE rowid=(
 		SELECT a.rowid FROM lottery_announcements a JOIN lotteries l ON l.id=a.lottery
 		WHERE l.chat=? AND l.state='drawn' AND a.message=0 AND a.card>0 AND a.retry_at<=?
+		AND NOT EXISTS (SELECT 1 FROM lottery_card_limits WHERE chat=a.chat AND retry_at>?)
 		AND NOT EXISTS (SELECT 1 FROM lottery_announcements WHERE flood_until>0 AND flood_until>?)
 		ORDER BY a.retry_at,a.rowid LIMIT 1
-	) RETURNING lottery,chat,card,retry_at`, now+120, group, now, now).Scan(&a.Lottery, &a.Chat, &a.Card, &a.leaseUntil)
+	) RETURNING lottery,chat,card,retry_at`, now+120, group, now, now, now).Scan(&a.Lottery, &a.Chat, &a.Card, &a.leaseUntil)
 	return a, err
 }
 

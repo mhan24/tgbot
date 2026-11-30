@@ -41,6 +41,21 @@ func (r lotteryRecord) HasPublicationNotice() bool {
 	return r.PublicationChat() != r.Chat || r.Options.PublishChannel != 0 || len(r.Options.Partners) > 0
 }
 
+func lotteryPublicationStatus(r lotteryRecord) string {
+	switch {
+	case r.State == "cancelled":
+		return fmt.Sprintf("抽奖 #%d 已取消。", r.ID)
+	case r.State == "drawn":
+		return fmt.Sprintf("抽奖 #%d 已开奖。发送 /winlist %d 查看结果。", r.ID, r.ID)
+	case r.Awaiting:
+		return fmt.Sprintf("抽奖 #%d 正在等待联合发布。请把对应链接发给各群或频道的管理员，会签链接 7 天内有效。", r.ID)
+	case r.Card == 0:
+		return fmt.Sprintf("抽奖 #%d 已确认，报名卡待发布。机器人会自动重试，发送 /winlist %d 查看进度。", r.ID, r.ID)
+	default:
+		return fmt.Sprintf("抽奖 #%d 已确认发布，可以发送 /winlist %d 查看进度。", r.ID, r.ID)
+	}
+}
+
 func canAuthorizeLottery(member M, channel, pin bool) bool {
 	if member["status"] == "creator" {
 		return true

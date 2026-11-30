@@ -207,6 +207,9 @@ func (b *Bot) poll(ctx context.Context) error {
 			err := batch.err
 			if err == nil {
 				for _, entry := range list(batch.updates) {
+					if ctx.Err() != nil {
+						return nil
+					}
 					update := obj(entry)
 					err = b.checkpoint(update, started)
 					if err != nil {
@@ -214,13 +217,16 @@ func (b *Bot) poll(ctx context.Context) error {
 					}
 					offset = num(update["update_id"]) + 1
 					updated = time.Now().Unix()
+					// One batch can contain 100 updates with slow API calls.
 					select {
 					case job := <-b.jobs:
 						b.finish(job)
 					default:
 					}
-					if ctx.Err() != nil {
-						return nil
+					select {
+					case <-tick.C:
+						b.maintenance()
+					default:
 					}
 				}
 			}

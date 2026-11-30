@@ -138,7 +138,7 @@ func (e *Exchange) Convert(args []string) (string, error) {
 	readRate := func(code string) (*big.Rat, error) {
 		value, ok := rates[code]
 		if !ok {
-			return nil, fmt.Errorf("暂不支持币种 %s，例如 /rate USD CNY。", html.EscapeString(code))
+			return nil, fmt.Errorf("暂不支持币种 %s，例如 /rate USD CNY。", html.EscapeString(clipRunes(code, 32)))
 		}
 		var decimal string
 		switch v := value.(type) {

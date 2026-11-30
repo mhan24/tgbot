@@ -75,6 +75,7 @@ func (b *Bot) syncLotteryPins() error {
 		err := b.db.QueryRow(`UPDATE lottery_pins SET retry_at=? WHERE rowid=(
 			SELECT p.rowid FROM lottery_pins p WHERE p.pinned=0 AND p.retry_at<=?
 			AND EXISTS (SELECT 1 FROM lotteries WHERE id=p.lottery AND chat=? AND `+activityOpen+`)
+			AND NOT EXISTS (SELECT 1 FROM lottery_card_limits WHERE chat=p.chat AND retry_at>unixepoch())
 			ORDER BY p.retry_at,p.rowid LIMIT 1) RETURNING lottery,chat,card`,
 			now+60, now, b.group, now).Scan(&lottery, &chat, &card)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -99,7 +100,12 @@ func (b *Bot) syncLotteryPins() error {
 				}
 				delay = max(delay, api.RetryAfter)
 			}
-			retry = now + int64(delay)
+			retry = time.Now().Unix() + int64(delay)
+			if api != nil && api.Code == 429 {
+				if err := b.lotteries.delayCards(chat, retry); err != nil {
+					return err
+				}
+			}
 		}
 		if telegramEditError(pinErr, "message to pin not found") {
 			// The normal publication loop will edit the missing card, then replace it.
@@ -121,6 +127,7 @@ func (b *Bot) syncLotteryPins() error {
 		err := b.db.QueryRow(`UPDATE lottery_pins SET report_at=? WHERE rowid=(
 			SELECT p.rowid FROM lottery_pins p JOIN lotteries l ON l.id=p.lottery
 			WHERE l.chat=? AND l.state='open' AND p.problem!=p.reported AND p.report_at<=?
+			AND NOT EXISTS (SELECT 1 FROM lottery_card_limits WHERE chat=l.source_chat AND retry_at>unixepoch())
 			ORDER BY p.report_at,p.rowid LIMIT 1)
 			RETURNING lottery,chat,card,problem,(SELECT source_chat FROM lotteries WHERE id=lottery_pins.lottery),
 			(SELECT source FROM lotteries WHERE id=lottery_pins.lottery)`, now+60, b.group, now).Scan(&lottery, &chat, &card, &problem, &origin, &source)
@@ -144,7 +151,13 @@ func (b *Bot) syncLotteryPins() error {
 				}
 				delay = max(delay, api.RetryAfter)
 			}
-			_, err = b.db.Exec("UPDATE lottery_pins SET report_at=? WHERE lottery=? AND chat=? AND card=?", now+int64(delay), lottery, chat, card)
+			retryAt := time.Now().Unix() + int64(delay)
+			if api != nil && api.Code == 429 {
+				if err := b.lotteries.delayCards(origin, retryAt); err != nil {
+					return err
+				}
+			}
+			_, err = b.db.Exec("UPDATE lottery_pins SET report_at=? WHERE lottery=? AND chat=? AND card=?", retryAt, lottery, chat, card)
 		} else {
 			_, err = b.db.Exec("UPDATE lottery_pins SET reported=?,report_at=0 WHERE lottery=? AND chat=? AND card=?", problem, lottery, chat, card)
 		}

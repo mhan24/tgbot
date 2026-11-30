@@ -168,13 +168,10 @@ func (g *AdGuard) Drain() error {
 				first = err
 			}
 		default:
-			if first != nil || !g.Enabled() {
+			if !g.Enabled() {
 				return first
 			}
-			if err := g.retryCheck(); err != nil {
-				return err
-			}
-			return g.retryKick()
+			return errors.Join(first, g.retryCheck(), g.retryKick())
 		}
 	}
 }
@@ -323,6 +320,10 @@ func (g *AdGuard) retryKick() error {
 }
 
 func (g *AdGuard) deferKick(uid int64, cause error) error {
+	if telegramMemberMissing(cause) {
+		_, err := g.b.db.Exec("DELETE FROM ad_warnings WHERE uid=?", uid)
+		return err
+	}
 	retry := telegramRetryDelay(cause, verifyRetry*time.Second)
 	_, err := g.b.db.Exec("UPDATE ad_warnings SET at=? WHERE uid=?", time.Now().Add(retry).Unix()-verifyRetry, uid)
 	log.Printf("Ad removal deferred uid=%d retry=%s: %v", uid, retry, cause)
@@ -348,26 +349,25 @@ func (g *AdGuard) kick(uid int64, count int, who, reason string) error {
 func (g *AdGuard) send(chat int64, text string) error { _, err := g.b.send(chat, text); return err }
 
 func (g *AdGuard) Command(message M, name string) error {
-	chat := num(obj(message["chat"])["id"])
 	actor := num(obj(message["from"])["id"])
 	if actor == 0 {
-		return g.send(chat, "只有群主和群管理员可以管理广告检查。")
+		return g.b.commandReply(message, "只有群主和群管理员可以管理广告检查。")
 	}
 	admin, err := g.b.admin(actor)
 	if err != nil {
 		return err
 	}
 	if !admin {
-		return g.send(chat, "只有群主和群管理员可以管理广告检查。")
+		return g.b.commandReply(message, "只有群主和群管理员可以管理广告检查。")
 	}
 	args := strings.Fields(str(message["text"]))
 	if len(args) > 0 {
 		args = args[1:]
 	}
 	if name == "/whitelist" {
-		return g.whitelist(chat, actor, message, args)
+		return g.whitelist(actor, message, args)
 	}
-	return g.clear(chat, actor, message, args)
+	return g.clear(actor, message, args)
 }
 
 func (g *AdGuard) target(message M, args []string) (int64, M) {
@@ -399,20 +399,20 @@ func (g *AdGuard) target(message M, args []string) (int64, M) {
 	return uid, user
 }
 
-func (g *AdGuard) whitelist(chat, actor int64, message M, args []string) error {
+func (g *AdGuard) whitelist(actor int64, message M, args []string) error {
 	if len(args) == 0 {
-		return g.send(chat, adUsage)
+		return g.b.commandReply(message, adUsage)
 	}
 	action := strings.ToLower(args[0])
 	if action == "list" && len(args) == 1 {
-		return g.sendList(chat)
+		return g.sendList(message)
 	}
 	if action != "add" && action != "remove" {
-		return g.send(chat, adUsage)
+		return g.b.commandReply(message, adUsage)
 	}
 	uid, user := g.target(message, args[1:])
 	if uid == 0 {
-		return g.send(chat, noAdTarget)
+		return g.b.commandReply(message, noAdTarget)
 	}
 	who := adMemberLink(uid, user)
 	if action == "remove" {
@@ -425,12 +425,12 @@ func (g *AdGuard) whitelist(chat, actor int64, message M, args []string) error {
 			return err
 		}
 		if n == 0 {
-			return g.send(chat, who+" 不在广告白名单中。")
+			return g.b.commandReply(message, who+" 不在广告白名单中。")
 		}
 		if err := g.b.audit(actor, uid, "ad_whitelist_remove", ""); err != nil {
 			return err
 		}
-		return g.send(chat, "已将 "+who+" 移出广告白名单，之后的消息会照常检查。")
+		return g.b.commandReply(message, "已将 "+who+" 移出广告白名单，之后的消息会照常检查。")
 	}
 	name := ""
 	if len(user) > 0 {
@@ -453,7 +453,7 @@ func (g *AdGuard) whitelist(chat, actor int64, message M, args []string) error {
 		if err := tx.Rollback(); err != nil {
 			return err
 		}
-		return g.send(chat, who+" 已在广告白名单中。")
+		return g.b.commandReply(message, who+" 已在广告白名单中。")
 	}
 	res, err = tx.Exec("DELETE FROM ad_warnings WHERE uid=?", uid)
 	if err != nil {
@@ -473,10 +473,10 @@ func (g *AdGuard) whitelist(chat, actor int64, message M, args []string) error {
 	if n > 0 {
 		text += "，原有警告已清空"
 	}
-	return g.send(chat, text+"。")
+	return g.b.commandReply(message, text+"。")
 }
 
-func (g *AdGuard) sendList(chat int64) error {
+func (g *AdGuard) sendList(message M) error {
 	rows, err := g.b.db.Query("SELECT uid,name FROM ad_whitelist ORDER BY at,uid")
 	if err != nil {
 		return err
@@ -514,17 +514,17 @@ func (g *AdGuard) sendList(chat int64) error {
 		return err
 	}
 	if count == 0 {
-		return g.send(chat, "广告白名单是空的。回复成员的消息发送 /whitelist add 添加。")
+		return g.b.commandReply(message, "广告白名单是空的。回复成员的消息发送 /whitelist add 添加。")
 	}
 	for _, p := range append(pages, page) {
-		if err := g.send(chat, p); err != nil {
+		if err := g.b.commandReply(message, p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (g *AdGuard) clear(chat, actor int64, message M, args []string) error {
+func (g *AdGuard) clear(actor int64, message M, args []string) error {
 	if len(args) == 1 && strings.EqualFold(args[0], "all") {
 		res, err := g.b.db.Exec("DELETE FROM ad_warnings")
 		if err != nil {
@@ -537,20 +537,20 @@ func (g *AdGuard) clear(chat, actor int64, message M, args []string) error {
 		if err = g.b.audit(actor, 0, "ad_clear", "all"); err != nil {
 			return err
 		}
-		return g.send(chat, fmt.Sprintf("已清空所有人的广告警告（%d 人）。", n))
+		return g.b.commandReply(message, fmt.Sprintf("已清空所有人的广告警告（%d 人）。", n))
 	}
 	uid, user := g.target(message, args)
 	if uid == 0 {
 		if len(args) == 0 && message["reply_to_message"] == nil {
-			return g.send(chat, adUsage)
+			return g.b.commandReply(message, adUsage)
 		}
-		return g.send(chat, noAdTarget)
+		return g.b.commandReply(message, noAdTarget)
 	}
 	who := adMemberLink(uid, user)
 	var n int
 	err := g.b.db.QueryRow("DELETE FROM ad_warnings WHERE uid=? RETURNING count", uid).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
-		return g.send(chat, who+" 没有广告警告。")
+		return g.b.commandReply(message, who+" 没有广告警告。")
 	}
 	if err != nil {
 		return err
@@ -558,5 +558,5 @@ func (g *AdGuard) clear(chat, actor int64, message M, args []string) error {
 	if err = g.b.audit(actor, uid, "ad_clear", strconv.Itoa(n)); err != nil {
 		return err
 	}
-	return g.send(chat, fmt.Sprintf("已清空 %s 的 %d 次广告警告。", who, n))
+	return g.b.commandReply(message, fmt.Sprintf("已清空 %s 的 %d 次广告警告。", who, n))
 }

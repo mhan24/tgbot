@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,11 @@ func TestTimedDrawStartsWithFirstPublishedCard(t *testing.T) {
 	if err != nil || r.State != "open" || r.Card != 0 {
 		t.Fatal("unpublished draw was settled", r, err)
 	}
+	winlist := fmt.Sprintf("/winlist %d", r.ID)
+	f.command(19, 19, winlist)
+	if replies := api.posts[19]; len(replies) != 1 || !strings.Contains(str(replies[0]["text"]), "待发布") || strings.Contains(str(replies[0]["text"]), "报名中") {
+		t.Fatal("unpublished draw was advertised as accepting entries", replies)
+	}
 	now := time.Now().Unix()
 	if settled, err := f.b.lotteries.Finish(group, r.ID, false, now); err != nil || settled.State != "open" {
 		t.Fatal("manual check settled an unpublished draw", settled, err)
@@ -82,6 +88,10 @@ func TestTimedDrawStartsWithFirstPublishedCard(t *testing.T) {
 	}
 	if posts := api.posts[group]; len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "发布 10 分钟后") || !strings.Contains(str(posts[0]["text"]), "报名中") {
 		t.Fatal("first delivery was not the registration card", posts)
+	}
+	f.command(19, 19, winlist)
+	if replies := api.posts[19]; len(replies) != 2 || !strings.Contains(str(replies[1]["text"]), "报名中") {
+		t.Fatal("winlist did not open with the first card", replies)
 	}
 	if joined, err := f.b.lotteries.Join(group, r.ID, 51, "甲", now+59); err != nil || joined != "joined" {
 		t.Fatal(joined, err)

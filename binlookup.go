@@ -57,6 +57,10 @@ type binPayload struct {
 	BankPhone string `json:"bank_phone"`
 }
 
+func (p binPayload) usable() bool {
+	return p.Version == 3 && p != (binPayload{Version: 3})
+}
+
 func cleanBinValue(v any) string {
 	text := strings.TrimSpace(str(v))
 	if strings.EqualFold(text, "unknown") {
@@ -103,7 +107,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	err := b.db.QueryRow("SELECT fetched,payload FROM bin_cache WHERE bin=?", number).Scan(&fetched, &raw)
 	if err == nil {
 		var cached binPayload
-		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.Version == 3 && cached.Scheme != "" {
+		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.usable() {
 			return cached.format(number), nil
 		}
 		if _, err = b.db.Exec("DELETE FROM bin_cache WHERE bin=?", number); err != nil {
@@ -115,12 +119,11 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	if now.Before(b.failedUntil) {
 		return "", errBinUnavailable
 	}
-	notListed := fmt.Errorf("BIN %s 未收录，请确认号码后重试。", number)
 	data, err := httpJSON(http.MethodGet, b.url+number, nil, map[string]string{"Accept-Version": "3"}, 6*time.Second)
 	if err != nil {
 		var status *HTTPStatus
 		if errors.As(err, &status) && status.Code == 404 {
-			return "", notListed
+			return "", fmt.Errorf("BIN %s 未收录，请确认号码后重试。", number)
 		}
 		b.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
 		if status != nil && status.Code == 429 {
@@ -129,8 +132,8 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		return "", errBinUnavailable
 	}
 	p := normalizeBin(data)
-	if p.Scheme == "" {
-		return "", notListed
+	if !p.usable() {
+		return "", errBinUnavailable
 	}
 	encoded, err := json.Marshal(p)
 	if err != nil {

@@ -89,14 +89,7 @@ func (b *Bot) partnerApprovalText(r lotteryRecord) (string, error) {
 	}
 	defer rows.Close()
 	var text strings.Builder
-	switch {
-	case r.State == "cancelled":
-		fmt.Fprintf(&text, "抽奖 #%d 已取消。", r.ID)
-	case r.Awaiting:
-		fmt.Fprintf(&text, "抽奖 #%d 正在等待联合发布。请把对应链接发给各群或频道的管理员，会签链接 7 天内有效。", r.ID)
-	default:
-		fmt.Fprintf(&text, "抽奖 #%d 已确认发布，可以发送 /winlist %d 查看进度。", r.ID, r.ID)
-	}
+	text.WriteString(lotteryPublicationStatus(r))
 	for rows.Next() {
 		var chat int64
 		var token, decision string
@@ -434,7 +427,12 @@ func (b *Bot) syncPartnerCards(r lotteryRecord, now int64) error {
 
 func (b *Bot) syncPartnerNotice(r lotteryRecord) error {
 	var rev, prompt int64
-	if err := b.db.QueryRow("SELECT revision,preview FROM lottery_signings WHERE lottery=?", r.ID).Scan(&rev, &prompt); err != nil {
+	err := b.db.QueryRow(`SELECT revision,preview FROM lottery_signings WHERE lottery=? AND (shown!=revision OR shown_state!=?)
+		AND NOT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=? AND retry_at>unixepoch())`, r.ID, r.State, r.SourceChat).Scan(&rev, &prompt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	body, err := b.partnerApprovalText(r)
@@ -444,7 +442,13 @@ func (b *Bot) syncPartnerNotice(r lotteryRecord) error {
 	_, err = b.call("editMessageText", M{"chat_id": r.SourceChat, "message_id": prompt, "text": body, "link_preview_options": M{"is_disabled": true}})
 	if err != nil && !telegramEditError(err, "message is not modified", "message to edit not found", "message can't be edited") {
 		var api *APIError
-		if !errors.As(err, &api) || api.Code != 403 {
+		if !errors.As(err, &api) {
+			return err
+		}
+		if api.Code == 429 {
+			return b.lotteries.delayCards(r.SourceChat, time.Now().Add(telegramRetryDelay(err, 5*time.Second)).Unix())
+		}
+		if api.Code != 403 {
 			return err
 		}
 	}
@@ -461,7 +465,8 @@ func (b *Bot) syncLotteryPartners() error {
 		return err
 	}
 	ids, err := b.lotteries.ids(`SELECT s.lottery FROM lottery_signings s JOIN lotteries l ON l.id=s.lottery
-		WHERE l.chat=? AND (s.shown!=s.revision OR s.shown_state!=l.state)`, b.group)
+		WHERE l.chat=? AND (s.shown!=s.revision OR s.shown_state!=l.state)
+		AND NOT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=l.source_chat AND retry_at>?)`, b.group, now)
 	if err != nil {
 		return err
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -54,7 +53,7 @@ func TestAISearchAndModelMessages(t *testing.T) {
 			if !strings.Contains(supplied.String(), "@member") || !strings.Contains(supplied.String(), "https://example.org") {
 				t.Error("missing user-level context")
 			}
-			fmt.Fprint(w, `{"model":"served-model","choices":[{"message":{"content":"**<今天>**"}}]}`)
+			fmt.Fprint(w, `{"model":"served-model","choices":[{"message":{"content":"#include <今天> 2**10 __init__"}}]}`)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -66,7 +65,7 @@ func TestAISearchAndModelMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"&lt;今天&gt;", "served-model", "需要联网 0.81", "已联网（1 条结果）"} {
+	for _, s := range []string{"#include <今天> 2**10 __init__", "served-model", "需要联网 0.81", "已联网（1 条结果）"} {
 		if !strings.Contains(parts[0], s) {
 			t.Errorf("missing %s in %q", s, parts)
 		}
@@ -133,14 +132,18 @@ func TestAIUnsafeVerdictsNeverModerate(t *testing.T) {
 	}
 }
 
-func TestAISplitKeepsUTF16AndEntities(t *testing.T) {
+func TestAISplitKeepsPlainTextAndUTF16(t *testing.T) {
 	input := strings.Repeat("🔥<&字", 950)
 	var decoded strings.Builder
-	for _, s := range splitAIAnswer(input, 3500) {
+	parts := splitAIAnswer(input, 3500)
+	if len(parts) != 2 {
+		t.Fatalf("got %d parts for 4750 UTF-16 units", len(parts))
+	}
+	for _, s := range parts {
 		if len(utf16.Encode([]rune(s))) > 3500 {
-			t.Fatal("oversize escaped output")
+			t.Fatal("oversize output")
 		}
-		decoded.WriteString(html.UnescapeString(s))
+		decoded.WriteString(s)
 	}
 	if decoded.String() != input {
 		t.Fatal("split corrupted text")
@@ -173,7 +176,7 @@ func TestChatAIHandlesUTF16AndConversation(t *testing.T) {
 		t.Fatal("accepted mid-surrogate entity")
 	}
 	c.Remember(msg)
-	c.Remember(M{"message_id": 4, "message_thread_id": 7, "chat": M{"id": -1}, "from": M{"id": 8}, "text": "其他话题的发言"})
+	c.Remember(M{"message_id": 4, "message_thread_id": 7, "is_topic_message": true, "chat": M{"id": -1}, "from": M{"id": 8}, "text": "其他话题的发言"})
 	msg = M{"message_id": 3, "chat": M{"id": -1}, "reply_to_message": M{"message_id": 1, "caption": "风景", "from": M{"first_name": "乙"}, "photo": []any{M{"file_id": "small"}, M{"file_id": "large"}}}}
 	msg["text"], msg["from"] = "当前提问", M{"id": 8}
 	c.Remember(msg)
@@ -274,7 +277,7 @@ func TestAIReplyRetainsAnswerDuringFloodWait(t *testing.T) {
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"回答"}}]}`)
 		case "/sendMessage":
 			var body M
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(str(body["text"]), "回答") || num(body["message_thread_id"]) != 42 {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(str(body["text"]), "回答") || body["parse_mode"] != nil || num(body["message_thread_id"]) != 42 {
 				t.Error("answer was lost or moved to a different topic", body, err)
 			}
 			if sends.Add(1) == 1 {
@@ -296,11 +299,43 @@ func TestAIReplyRetainsAnswerDuringFloodWait(t *testing.T) {
 	api := NewTelegram("fixture")
 	api.base = s.URL + "/"
 	c := newChatAI(&Bot{ai: a, api: api})
-	if err := c.Reply(M{"chat": M{"id": -1}, "message_id": 10, "message_thread_id": 42, "from": M{"id": 7}}, "怎么处理"); err != nil {
+	if err := c.Reply(M{"chat": M{"id": -1}, "message_id": 10, "message_thread_id": 42, "is_topic_message": true, "from": M{"id": 7}}, "怎么处理"); err != nil {
 		t.Fatal(err)
 	}
 	c.workers.Wait()
 	if sends.Load() != 2 || models.Load() != 1 {
 		t.Fatalf("reply attempts %d, model calls %d", sends.Load(), models.Load())
+	}
+}
+
+func TestChatAIRepliesToOrdinaryThread(t *testing.T) {
+	const question = "这段代码有什么问题？\nif ready:\n    run('a  b')"
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := decodeObject(r.Body)
+		messages := list(p["messages"])
+		if err != nil || len(messages) == 0 || str(obj(messages[len(messages)-1])["content"]) != question {
+			t.Errorf("question changed before model request: %v, %v", p, err)
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer model.Close()
+	api := &verificationTelegram{requests: map[string][]M{}}
+	cfg := map[string]string{"AI_API_BASE": model.URL, "AI_API_KEY": "fixture", "AI_THINKING_STICKER": "sticker"}
+	c := newChatAI(&Bot{ai: newAI(cfg), api: api, cfg: cfg, username: "Bot"})
+	msg := M{"chat": M{"id": -1}, "message_id": 11, "message_thread_id": 10, "from": M{"id": 7},
+		"text": "@Bot " + question, "entities": []any{M{"type": "mention", "offset": 0, "length": 4}}}
+	q, mentioned := c.MentionQuestion(msg)
+	if !mentioned {
+		t.Fatal("unrecognized bot mention")
+	}
+	if err := c.Reply(msg, q); err != nil {
+		t.Fatal(err)
+	}
+	c.workers.Wait()
+	for _, method := range []string{"sendSticker", "sendMessage"} {
+		calls := api.requests[method]
+		if len(calls) != 1 || calls[0]["message_thread_id"] != nil || num(obj(calls[0]["reply_parameters"])["message_id"]) != 11 {
+			t.Fatalf("%s: %v", method, calls)
+		}
 	}
 }

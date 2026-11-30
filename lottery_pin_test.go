@@ -138,12 +138,27 @@ func TestLotteryPinDelivery(t *testing.T) {
 	}
 	home := create(16, `{"Pin":true}`)
 	exec("UPDATE lotteries SET card=85 WHERE id=?", home.ID)
+	sameRoom := create(17, `{"Pin":true}`)
+	exec("UPDATE lotteries SET card=86 WHERE id=?", sameRoom.ID)
 	a.failChat = f.b.group
 	a.fail = &APIError{Code: 429, RetryAfter: 900}
 	tick()
 	var seconds int64
 	if err := f.b.db.QueryRow("SELECT retry_at-unixepoch() FROM lottery_pins WHERE lottery=?", home.ID).Scan(&seconds); err != nil || seconds < 890 || len(a.pins) != 6 || num(a.pins[5]["chat_id"]) != f.b.group {
 		t.Fatal(seconds, err, a.pins)
+	}
+	f.start()
+	f.b.api = a
+	tick()
+	if len(a.pins) != 6 {
+		t.Fatal("attempted another pin in the same room during the flood wait", a.pins)
+	}
+	exec("UPDATE lottery_card_limits SET retry_at=0")
+	exec("UPDATE lottery_pins SET retry_at=0")
+	a.fail = nil
+	tick()
+	if len(a.pins) != 8 {
+		t.Fatal("pending pins did not resume", a.pins)
 	}
 }
 
