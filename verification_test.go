@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 type verificationTelegram struct {
@@ -196,7 +197,7 @@ func TestAdmissionProfileRules(t *testing.T) {
 		t.Fatal("did not decline advertisement")
 	}
 	f.api.bio = "看这里：t.me/Sooo?start=a_123"
-	if f.admit(5, "member", "") != nil || len(f.api.requests["banChatMember"]) != 1 || len(f.api.requests["unbanChatMember"]) != 1 {
+	if f.admit(5, "member", "") != nil || len(f.api.requests["banChatMember"]) != 0 || len(f.api.requests["unbanChatMember"]) != 1 || flag(f.api.requests["unbanChatMember"][0]["only_if_banned"]) {
 		t.Fatal("did not remove direct advertiser")
 	}
 	f.exec("INSERT INTO ad_whitelist VALUES(5,'A',1,0)")
@@ -232,8 +233,99 @@ func TestAdmissionDeliveryTimeoutAndRetry(t *testing.T) {
 		t.Fatal("did not clean expired challenge")
 	}
 	f.api.errors["restrictChatMember"] = &APIError{Code: 403}
-	if f.admit(3, "member", "") != nil || len(f.api.requests["banChatMember"]) != 1 {
+	if f.admit(3, "member", "") != nil || len(f.api.requests["unbanChatMember"]) != 1 {
 		t.Fatal("unrestricted direct join remained after mute failure")
+	}
+}
+
+func TestAdmissionReturnRequestRetriesCurrentMembership(t *testing.T) {
+	for _, kind := range []string{"request", "member"} {
+		t.Run(kind, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			first := f.admit(2, kind, "")
+			f.complete(first, 200)
+			if err := f.v.Forget(2); err != nil {
+				t.Fatal(err)
+			}
+			f.complete(first, 410)
+			f.api.errors["approveChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 120}
+			r := f.admit(2, "request", "")
+			if r == nil || r.kind != "request" || r.approved || r.approveAttempts != 1 || r.retryAt < time.Now().Unix()+119 {
+				t.Fatalf("renewed request did not retain Telegram's delay: %+v", r)
+			}
+			attempts := len(f.api.requests["approveChatJoinRequest"])
+			f.admit(2, "request", "")
+			f.tick()
+			if len(f.api.requests["approveChatJoinRequest"]) != attempts {
+				t.Fatal("retried early")
+			}
+			delete(f.api.errors, "approveChatJoinRequest")
+			f.exec("UPDATE verification SET retry_at=0")
+			f.tick()
+			if !f.row(2).approved || len(f.api.requests["sendMessage"]) != 1 {
+				t.Fatal("recent proof failed to approve the new request")
+			}
+		})
+	}
+}
+
+func TestAdmissionNewRequestAfterUnobservedDeparture(t *testing.T) {
+	f := makeVerificationFixture(t)
+	r := f.admit(2, "request", "")
+	f.complete(r, 200)
+	f.admit(2, "request", "")
+	if len(f.api.requests["approveChatJoinRequest"]) != 1 {
+		t.Fatal("replayed request approved while already in group")
+	}
+	f.api.groupStatus = "left"
+	if r = f.admit(2, "request", ""); !r.approved || len(f.api.requests["approveChatJoinRequest"]) != 2 {
+		t.Fatal("older approval masked a new application")
+	}
+}
+
+func TestAdmissionProfileRejectionRetries(t *testing.T) {
+	f := makeVerificationFixture(t)
+	first := f.admit(2, "request", "")
+	f.api.errors["declineChatJoinRequest"] = &APIError{Code: 429, RetryAfter: 90}
+	r := f.admit(2, "request", "t.me/sooo?start=a_123")
+	f.complete(first, 410)
+	if r == nil || r.state != "reject_ad_profile" || r.retryAt < time.Now().Unix()+89 {
+		t.Fatalf("failed rejection was lost: %+v", r)
+	}
+	f.admit(2, "request", "t.me/sooo?start=a_123")
+	f.tick()
+	if len(f.api.requests["declineChatJoinRequest"]) != 1 {
+		t.Fatal("ignored rejection retry delay")
+	}
+	delete(f.api.errors, "declineChatJoinRequest")
+	f.exec("UPDATE verification SET retry_at=0")
+	f.tick()
+	if f.row(2) != nil || len(f.api.requests["declineChatJoinRequest"]) != 2 {
+		t.Fatal("rejection did not finish")
+	}
+}
+
+func TestAdmissionDoesNotUndoModeratorBanOrBanOnLookupError(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.admit(2, "member", "")
+	f.exec("UPDATE verification SET expires=0")
+	f.api.groupStatus = "kicked"
+	f.tick()
+	if len(f.api.requests["unbanChatMember"]) != 0 || f.row(2) != nil {
+		t.Fatal("timeout should leave the moderator's ban in place")
+	}
+	f.api.errors["getChatMember"] = &APIError{Code: 500}
+	err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, "")
+	if err == nil || len(f.api.requests["banChatMember"]) != 0 {
+		t.Fatal("failed inviter lookup treated as permission to ban")
+	}
+	delete(f.api.errors, "getChatMember")
+	f.api.groupStatus = "administrator"
+	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, M{"id": 44}, ""); err != nil || len(f.api.requests["banChatMember"]) != 0 {
+		t.Fatal("administrator-invited bot was banned", err)
+	}
+	if err := f.v.Admit(M{"id": 8, "is_bot": true}, "member", f.v.b.group, nil, ""); err != nil || len(f.api.requests["banChatMember"]) != 1 {
+		t.Fatal("unauthorized bot was not banned", err)
 	}
 }
 

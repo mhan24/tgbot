@@ -130,3 +130,122 @@ func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
 		t.Fatal("duplicate or missing approval")
 	}
 }
+
+func TestVerificationRemovesIndividualPermissions(t *testing.T) {
+	f := makeVerificationFixture(t)
+	for _, allow := range []bool{false, true} {
+		if err := f.v.b.setVerificationPermissions(71, allow); err != nil {
+			t.Fatal(err)
+		}
+		requests := f.api.requests["restrictChatMember"]
+		req := requests[len(requests)-1]
+		perms := obj(req["permissions"])
+		if len(perms) != 16 || !flag(req["use_independent_chat_permissions"]) || num(req["user_id"]) != 71 {
+			t.Fatalf("invalid restriction: %v", req)
+		}
+		for key, value := range perms {
+			if value != allow {
+				t.Fatalf("%s = %v, want %v", key, value, allow)
+			}
+		}
+	}
+	if len(f.api.requests["getChat"]) != 0 {
+		t.Fatal("copied group defaults into individual permissions")
+	}
+}
+
+func TestFloodWaitLeavesUpdatePending(t *testing.T) {
+	f := makeVerificationFixture(t)
+	update := M{"update_id": 77, "message": M{"chat": M{"type": "private", "id": 77}, "from": M{"id": 77}, "text": "/help"}}
+	for _, code := range []int{429, 401} {
+		failure := &APIError{Code: code, RetryAfter: 300}
+		f.api.errors["sendMessage"] = failure
+		for range 6 {
+			if err := f.v.b.checkpoint(update, 0); !errors.Is(err, failure) {
+				t.Fatalf("acknowledged update on %d: %v", code, err)
+			}
+		}
+		if code == 429 && telegramRetryDelay(failure, time.Second) != 5*time.Minute {
+			t.Fatal("ignored retry_after")
+		}
+	}
+	if len(f.api.requests["sendMessage"]) != 12 || len(f.v.b.failures) != 0 {
+		t.Fatal("unexpected immediate retry or consumed retry budget")
+	}
+	delete(f.api.errors, "sendMessage")
+	if err := f.v.b.checkpoint(update, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPollCursorExpiresBeforeTelegramCanChangeSequence(t *testing.T) {
+	f := makeVerificationFixture(t)
+	if err := f.v.b.checkpoint(M{"update_id": 500}, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if id, _, err := f.v.b.pollCursor(now); err != nil || id != 501 {
+		t.Fatal(id, err)
+	}
+	if id, _, err := f.v.b.pollCursor(now + 7*24*3600); err != nil || id != 0 {
+		t.Fatal(id, err)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT count(*) FROM processed").Scan(&count); err != nil || count != 0 {
+		t.Fatal("expired IDs retained", count, err)
+	}
+}
+
+func TestMenuRetryDelayAndPermanentFailure(t *testing.T) {
+	for _, tc := range []struct{ code, waits int }{{429, 3}, {400, 0}, {401, 0}, {403, 0}} {
+		api := &verificationTelegram{requests: map[string][]M{}, errors: map[string]error{
+			"getChatAdministrators": &APIError{Code: tc.code, RetryAfter: 90},
+		}}
+		waits := 0
+		_, _, err := syncCommandMenus(api, -1, func(d time.Duration) {
+			if d != 90*time.Second {
+				t.Fatal(d)
+			}
+			waits++
+		})
+		if err == nil || waits != tc.waits || len(api.requests["getChatAdministrators"]) != waits+1 {
+			t.Fatal(tc, waits, err)
+		}
+	}
+}
+
+type identityTelegram struct {
+	*verificationTelegram
+	groupType, channelType string
+}
+
+func (a *identityTelegram) Call(method string, p M) (any, error) {
+	switch method {
+	case "getMe":
+		return M{"id": 1234, "username": "testbot"}, nil
+	case "getWebhookInfo":
+		return M{"url": ""}, nil
+	case "getChat":
+		if num(p["chat_id"]) == -1001 {
+			return M{"type": a.groupType}, nil
+		}
+		return M{"type": a.channelType}, nil
+	case "getChatMember":
+		return M{"status": "creator"}, nil
+	}
+	return a.verificationTelegram.Call(method, p)
+}
+
+func TestIdentifyChecksChatTypesBeforePolling(t *testing.T) {
+	f := makeVerificationFixture(t)
+	for _, tc := range []struct {
+		group, channel string
+		valid          bool
+	}{{"supergroup", "channel", true}, {"channel", "supergroup", false}, {"group", "channel", false}, {"supergroup", "supergroup", false}} {
+		f.v.b.api = &identityTelegram{f.api, tc.group, tc.channel}
+		_, err := f.v.b.identify()
+		if (err == nil) != tc.valid {
+			t.Fatal(tc, err)
+		}
+	}
+}

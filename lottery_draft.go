@@ -101,6 +101,14 @@ func (s *lotteryStore) ConfirmDraft(group int64, d lotteryDraft, now time.Time, 
 	if strings.TrimSpace(d.Prize) == "" || d.Slots < 1 || d.Slots > 20 || (len(d.Options.Prizes) > 0 && lotteryPrizeSlots(d.Options.Prizes) != d.Slots) {
 		return lotteryRecord{}, errors.New("奖品与名额不符")
 	}
+	if deadline > 0 {
+		d.Options.DurationSeconds = deadline - now.Unix()
+		encoded, err := json.Marshal(d.Options)
+		if err != nil {
+			return lotteryRecord{}, err
+		}
+		opts = string(encoded)
+	}
 	if _, err = tx.Exec(lotteryInsert, group, d.Chat, d.Source, d.Prize, d.Slots, deadline, target, d.Keyword, opts, d.Options.CommentTarget); err != nil {
 		return lotteryRecord{}, err
 	}
@@ -112,11 +120,7 @@ func (s *lotteryStore) ConfirmDraft(group int64, d lotteryDraft, now time.Time, 
 	if err != nil {
 		return lotteryRecord{}, err
 	}
-	var duration int64
-	if r.Deadline > 0 {
-		duration = r.Deadline - now.Unix()
-	}
-	r.Awaiting, err = initLotteryPublication(tx, r, d.Owner, duration, d.Prompt, approvals)
+	r.Awaiting, err = initLotteryPublication(tx, r, d.Owner, d.Prompt, approvals)
 	if err != nil {
 		return lotteryRecord{}, err
 	}

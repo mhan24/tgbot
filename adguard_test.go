@@ -34,13 +34,14 @@ func (*adTestTelegram) Download(string) ([]byte, error) { return nil, nil }
 
 func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	f := makeVerificationFixture(t)
+	f.v.b.ai.typesafeKey = "test"
 	g := f.v.b.ads
 	enqueue := func(uid int64) {
 		g.inflight++
 		g.results <- adResult{job: adJob{id: uid, uid: uid}, isAd: true, score: 1}
 	}
 	f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(10,2,0)")
-	f.api.errors["banChatMember"] = &APIError{Method: "banChatMember", Code: 403}
+	f.api.errors["unbanChatMember"] = &APIError{Method: "unbanChatMember", Code: 429, RetryAfter: 120}
 	enqueue(10)
 	enqueue(11)
 	if err := g.Drain(); err != nil {
@@ -50,8 +51,27 @@ func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	if err := f.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=11").Scan(&warnings); err != nil || warnings != 1 {
 		t.Fatalf("next member warnings=%d, err=%v", warnings, err)
 	}
-	if g.Busy() || len(f.api.requests["banChatMember"]) != 1 || len(f.api.requests["sendMessage"]) != 1 {
+	if g.Busy() || len(f.api.requests["unbanChatMember"]) != 1 || len(f.api.requests["sendMessage"]) != 1 {
 		t.Fatal("moderation queue did not finish both decisions")
+	}
+	// More messages must not bring forward Telegram's retry deadline.
+	g.inflight++
+	g.results <- adResult{job: adJob{id: 99, uid: 10}, isAd: true, score: 1}
+	if err := g.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	var at int64
+	if err := f.db.QueryRow("SELECT at FROM ad_warnings WHERE uid=10").Scan(&at); err != nil || at+verifyRetry < time.Now().Unix()+119 {
+		t.Fatalf("removal retry deadline lost: %d, %v", at, err)
+	}
+	delete(f.api.errors, "unbanChatMember")
+	f.exec("UPDATE ad_warnings SET at=0 WHERE uid=10")
+	restarted, err := newAdGuard(f.v.b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Drain(); err != nil || len(f.api.requests["unbanChatMember"]) != 2 {
+		t.Fatal("deferred removal did not survive restart", err)
 	}
 	f.exec("DROP TABLE ad_whitelist")
 	enqueue(12)
@@ -132,12 +152,95 @@ func TestAdModerationAndWhitelist(t *testing.T) {
 	publish(15)
 	count(0)
 	calls := " " + strings.Join(api.calls, " ") + " "
-	if strings.Count(calls, " banChatMember ") != 1 || !strings.Contains(calls, "banChatMember unbanChatMember") {
+	if strings.Contains(calls, " banChatMember ") || strings.Count(calls, " unbanChatMember ") != 1 {
 		t.Fatalf("moderation calls: %s", calls)
 	}
 	message["from"] = M{"id": 1}
 	publish(16)
 	if strings.Count(strings.Join(api.calls, " "), "deleteMessage") != 6 {
 		t.Fatalf("admin moderated: %v", api.calls)
+	}
+}
+
+func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.v.b.ai.typesafeKey = "test"
+	job := adJob{id: 20, uid: 2}
+	f.api.errors["deleteMessage"] = &APIError{Code: 403}
+	if err := f.v.b.ads.punish(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.api.requests["sendMessage"]) != 0 {
+		t.Fatal("warned after Telegram rejected deletion")
+	}
+	delete(f.api.errors, "deleteMessage")
+	f.api.errors["getChatMember"] = &APIError{Code: 429, RetryAfter: 100}
+	if err := f.v.b.ads.punish(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	var due int64
+	if err := f.db.QueryRow("SELECT retry_at FROM ad_pending_checks WHERE message=?", job.id).Scan(&due); err != nil || due < time.Now().Unix()+99 {
+		t.Fatal("lost deferred ad check", err)
+	}
+	delete(f.api.errors, "getChatMember")
+	f.exec("UPDATE ad_pending_checks SET retry_at=0")
+	restarted, err := newAdGuard(f.v.b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.punish(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	updated := adJob{id: 21, uid: 2, revision: 2}
+	restarted.inflight = 2
+	restarted.pending[21] = 2
+	restarted.results <- adResult{job: updated, isAd: false}
+	updated.revision = 1
+	restarted.results <- adResult{job: updated, isAd: true, score: 1}
+	if err := restarted.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=2").Scan(&count); err != nil || count != 1 || len(f.api.requests["sendMessage"]) != 1 {
+		t.Fatalf("count=%d err=%v, duplicated warning for a replay or superseded edit", count, err)
+	}
+}
+
+func TestAdRecoveryRespectsExemptions(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.exec("INSERT INTO ad_warnings VALUES(2,3,0)")
+	if err := f.v.b.ads.Drain(); err != nil || len(f.api.requests["getChatMember"]) != 0 {
+		t.Fatal("disabled moderation processed a previous removal", err)
+	}
+	f.v.b.ai.typesafeKey = "test"
+	for _, status := range []string{"whitelisted", "administrator", "left", "kicked"} {
+		f.exec("INSERT OR REPLACE INTO ad_warnings VALUES(2,3,0)")
+		f.api.groupStatus = status
+		if status == "whitelisted" {
+			f.api.groupStatus = "member"
+			f.exec("INSERT INTO ad_whitelist VALUES(2,'A',1,0)")
+		}
+		if err := f.v.b.ads.Drain(); err != nil || len(f.api.requests["unbanChatMember"]) != 0 {
+			t.Fatalf("attempted removal of %s member: %v", status, err)
+		}
+		f.exec("DELETE FROM ad_whitelist WHERE uid=2")
+	}
+}
+
+func TestAdMessageIncludesHiddenLinksAndCaptionlessButtons(t *testing.T) {
+	const target = "https://example.com/promo"
+	entity := []any{M{"type": "text_link", "url": target}}
+	keyboard := M{"inline_keyboard": []any{[]any{M{"text": "打开", "url": target}}}}
+	for _, message := range []M{
+		{"text": strings.Repeat("文字", 1500), "entities": entity},
+		{"caption": "照片", "caption_entities": entity},
+		{"photo": []any{M{}}, "reply_markup": keyboard},
+	} {
+		if text := clipRunes(adMessageText(message), 2000); !strings.Contains(text, target) {
+			t.Fatal("moderation did not receive the link destination")
+		}
 	}
 }

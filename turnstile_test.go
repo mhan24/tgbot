@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,11 +48,32 @@ func TestWebAppIdentityAndArithmeticVectors(t *testing.T) {
 func testWebIdentity(uid int64) string {
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 	user := fmt.Sprintf(`{"id":%d}`, uid)
+	return signedWebFields(url.Values{"auth_date": {stamp}, "user": {user}})
+}
+
+func signedWebFields(fields url.Values) string {
+	var lines []string
+	for k := range fields {
+		lines = append(lines, k+"="+fields.Get(k))
+	}
+	sort.Strings(lines)
 	key := hmac.New(sha256.New, []byte("WebAppData"))
 	key.Write([]byte("bot-token"))
 	mac := hmac.New(sha256.New, key.Sum(nil))
-	mac.Write([]byte("auth_date=" + stamp + "\nuser=" + user))
-	return url.Values{"auth_date": {stamp}, "user": {user}, "hash": {hex.EncodeToString(mac.Sum(nil))}}.Encode()
+	mac.Write([]byte(strings.Join(lines, "\n")))
+	fields.Set("hash", hex.EncodeToString(mac.Sum(nil)))
+	return fields.Encode()
+}
+
+func TestWebAppSignedFieldSyntax(t *testing.T) {
+	now := time.Now()
+	for _, pair := range [][2]string{{"", "abc"}, {"extra=field", "abc"}, {"extra", "abc\n"}, {"extra\r", "abc"}} {
+		fields := url.Values{"auth_date": {strconv.FormatInt(now.Unix(), 10)}, "user": {`{"id":12}`}}
+		fields.Set(pair[0], pair[1])
+		if _, ok := telegramWebUser(signedWebFields(fields), "bot-token", now); ok {
+			t.Fatal("accepted malformed Telegram data-check field")
+		}
+	}
 }
 
 func TestVerificationEndpoint(t *testing.T) {

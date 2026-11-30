@@ -2,7 +2,6 @@ package main
 
 import (
 	"database/sql"
-	"strings"
 )
 
 const lotteryTable = `CREATE TABLE IF NOT EXISTS lotteries (
@@ -92,11 +91,11 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 		if _, err = tx.Exec("PRAGMA defer_foreign_keys=ON; DROP TRIGGER IF EXISTS lottery_count_entry"); err != nil {
 			return nil, err
 		}
-		if _, err = tx.Exec(strings.Replace(lotteryTable, "IF NOT EXISTS lotteries (", "lotteries_upgrade (", 1)); err != nil {
-			return nil, err
-		}
 		const cols = "id,chat,source_chat,source,card,prize,keyword,slots,deadline,target,entrants,state,winners,shown_state,shown_count"
-		if _, err = tx.Exec("INSERT INTO lotteries_upgrade(" + cols + ") SELECT " + cols + " FROM lotteries; DROP TABLE lotteries; ALTER TABLE lotteries_upgrade RENAME TO lotteries"); err != nil {
+		// Reinsert into the original parent name so SQLite resolves the entries'
+		// deferred foreign keys before commit.
+		if _, err = tx.Exec("CREATE TEMP TABLE lotteries_upgrade AS SELECT " + cols + " FROM lotteries; DROP TABLE lotteries;" + lotteryTable +
+			"INSERT INTO lotteries(" + cols + ") SELECT * FROM lotteries_upgrade; DROP TABLE lotteries_upgrade"); err != nil {
 			return nil, err
 		}
 	}
@@ -127,6 +126,16 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 		return nil, err
 	}
 	if _, err = tx.Exec(lotteryPartnerSchema); err != nil {
+		return nil, err
+	}
+	// Only unpublished timed draws need their original registration period.
+	// Once a draft has been replaced, retain any remaining time with a one-minute minimum.
+	if _, err = tx.Exec(`UPDATE lotteries AS l SET options=json_set(options,'$.DurationSeconds', coalesce(
+		(SELECT duration FROM lottery_signings WHERE lottery=l.id AND duration>0),
+		(SELECT CAST(draw_when AS INTEGER)*CASE substr(draw_when,-1) WHEN 'm' THEN 60 WHEN 'h' THEN 3600 WHEN 'd' THEN 86400 END
+		 FROM lottery_drafts WHERE chat=l.source_chat AND source=l.source AND step='closed'),
+		max(1,(deadline-unixepoch()+59)/60)*60))
+		WHERE state='open' AND card=0 AND deadline>0 AND json_extract(options,'$.DurationSeconds') IS NULL`); err != nil {
 		return nil, err
 	}
 	if _, err = tx.Exec(lotteryAnnouncementSchema); err != nil {

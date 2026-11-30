@@ -8,6 +8,7 @@ import (
 )
 
 type lotteryOptions struct {
+	DurationSeconds                                              int64 `json:",omitempty"`
 	Prizes                                                       []lotteryPrize
 	MinMessages, MinPoints, MinInvites, PointCost, CommentTarget int
 	RequireChannel                                               bool

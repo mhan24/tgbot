@@ -186,7 +186,7 @@ func (b *Bot) partnerStart(msg M, payload string) error {
 		text += "\n报名卡发布后会在所选位置置顶。"
 	}
 	if p.duration > 0 {
-		text += fmt.Sprintf("\n全部管理员同意后 %d 分钟开奖。", p.duration/60)
+		text += fmt.Sprintf("\n报名卡发布 %d 分钟后开奖。", p.duration/60)
 	}
 	text += "\n\n同意后，机器人会在这里发布报名卡，并在开奖时发消息公布结果。任何一方拒绝都会取消本场抽奖。"
 	_, err = b.send(uid, text, M{"reply_markup": M{"inline_keyboard": [][]M{{{"text": "同意联合发布", "callback_data": "sign:yes:" + token}, {"text": "拒绝发布", "callback_data": "sign:no:" + token}}}}})
@@ -219,12 +219,16 @@ func (b *Bot) partnerCallback(q M) error {
 	}
 	// A removed bot can still accept a refusal. Consent requires current posting rights.
 	if data[1] == "yes" {
-		if _, err := b.partnerChat(p.chat); err != nil {
+		target, err := b.partnerChat(p.chat)
+		if err != nil {
 			return b.lotteryReceipt(q, err.Error())
 		}
 		r, err := b.lotteries.Get(b.group, p.lottery)
 		if err != nil {
 			return err
+		}
+		if !canAuthorizeLottery(member, target["type"] == "channel", r.Options.Pin) {
+			return b.lotteryReceipt(q, "请由有权发布本场报名卡的管理员签署。若选择置顶，还需要该群的置顶权限或频道的编辑消息权限。")
 		}
 		if r.Options.Pin {
 			if err = b.validateLotteryPin(p.chat); err != nil {
@@ -267,8 +271,8 @@ func (s *lotteryStore) signPartner(group int64, p partnerRequest, token string, 
 	if decision == "no" {
 		_, err = tx.Exec("UPDATE lotteries SET awaiting=0,state='cancelled' WHERE id=?", id)
 	} else {
-		_, err = tx.Exec(`UPDATE lotteries SET awaiting=0,deadline=CASE WHEN deadline>0 THEN ?+(SELECT duration FROM lottery_signings WHERE lottery=?) ELSE 0 END
-			WHERE id=? AND NOT EXISTS(SELECT 1 FROM lottery_partners WHERE lottery=? AND decision!='yes')`, now, id, id, id)
+		_, err = tx.Exec(`UPDATE lotteries SET awaiting=0 WHERE id=?
+			AND NOT EXISTS(SELECT 1 FROM lottery_partners WHERE lottery=? AND decision!='yes')`, id, id)
 	}
 	if err != nil {
 		return err
@@ -289,7 +293,7 @@ func (s *lotteryStore) PartnerCard(group, id, chat, card int64) (bool, error) {
 func (b *Bot) partnerKeywordMessage(msg M) (bool, error) {
 	chat, user := obj(msg["chat"]), obj(msg["from"])
 	id, uid := num(chat["id"]), num(user["id"])
-	if id >= 0 || id == b.group || uid <= 0 || uid == b.botID || flag(user["is_bot"]) || msg["sender_chat"] != nil || msg["forward_origin"] != nil || flag(msg["is_automatic_forward"]) ||
+	if id >= 0 || id == b.group || uid <= 0 || uid == b.botID || !originalLotteryMessage(msg) ||
 		(chat["type"] != "supergroup" && chat["type"] != "group") {
 		return false, nil
 	}
@@ -338,11 +342,7 @@ func telegramEditError(err error, descriptions ...string) bool {
 func (b *Bot) partnerCardText(r lotteryRecord) string {
 	text := lotteryText(r)
 	if r.State == "open" {
-		link := ""
-		if group, ok := strings.CutPrefix(strconv.FormatInt(r.PublicationChat(), 10), "-100"); ok && group != "" {
-			link = fmt.Sprintf("https://t.me/c/%s/%d", group, r.Card)
-		}
-		if link != "" {
+		if link := lotteryCardLink(r.PublicationChat(), r.Card); link != "" {
 			text += fmt.Sprintf("\n\n报名者须为主群成员。<a href=\"%s\">查看首发报名卡</a>", link)
 		} else {
 			text += "\n\n报名者须为主群成员。"

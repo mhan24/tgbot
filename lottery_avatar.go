@@ -86,10 +86,16 @@ func (b *Bot) checkLotteryAvatars(r lotteryRecord, now int64) (bool, error) {
 	if !lotteryDue(r, now) {
 		return false, nil
 	}
-	users, err := b.lotteries.ids(`SELECT e.uid FROM lottery_entries e
-		WHERE e.lottery=? AND NOT EXISTS (
-			SELECT 1 FROM lottery_avatar_checks c WHERE c.lottery=e.lottery AND c.uid=e.uid
-		) ORDER BY e.ticket LIMIT ?`, r.ID, lotteryAvatarBatch+1)
+	// Seek past the checked prefix using the (lottery,uid) indexes. The second
+	// branch fills any gaps left by an interrupted scan that ran in ticket order.
+	users, err := b.lotteries.ids(`WITH progress AS (
+		SELECT coalesce(max(uid),0) AS last_uid FROM lottery_avatar_checks WHERE lottery=?1
+	)
+	SELECT uid FROM (SELECT uid FROM lottery_entries WHERE lottery=?1 AND uid>(SELECT last_uid FROM progress) ORDER BY uid)
+	UNION ALL
+	SELECT e.uid FROM lottery_entries e WHERE e.lottery=?1 AND e.uid<=(SELECT last_uid FROM progress)
+		AND NOT EXISTS(SELECT 1 FROM lottery_avatar_checks c WHERE c.lottery=e.lottery AND c.uid=e.uid)
+	LIMIT ?2`, r.ID, lotteryAvatarBatch+1)
 	if err != nil || len(users) == 0 {
 		return err == nil, err
 	}

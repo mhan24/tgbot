@@ -139,7 +139,7 @@ func (b *Bot) createLottery(msg M, chat int64, args []string) error {
 }
 
 func lotteryDue(r lotteryRecord, now int64) bool {
-	return !r.Awaiting && r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target || r.Options.CommentTarget > 0 && r.Comments >= r.Options.CommentTarget)
+	return r.Card > 0 && !r.Awaiting && r.State == "open" && (r.Deadline > 0 && now >= r.Deadline || r.Target > 0 && int64(r.Count) >= r.Target || r.Options.CommentTarget > 0 && r.Comments >= r.Options.CommentTarget)
 }
 
 func (b *Bot) finishLottery(r lotteryRecord, cancel bool, now int64) (lotteryRecord, error) {
@@ -255,9 +255,14 @@ func (b *Bot) joinLotteryMember(r lotteryRecord, user M) (string, error) {
 	return b.lotteries.Join(r.Chat, r.ID, uid, clipRunes(name, 64), time.Now().Unix())
 }
 
+func originalLotteryMessage(msg M) bool {
+	return msg["sender_chat"] == nil && msg["via_bot"] == nil && msg["forward_origin"] == nil &&
+		msg["forward_date"] == nil && msg["edit_date"] == nil && !flag(msg["is_automatic_forward"]) && !flag(obj(msg["from"])["is_bot"])
+}
+
 func (b *Bot) matchLotteryKeyword(msg M) (lotteryRecord, error) {
 	keyword, err := lotteryKeyword(str(msg["text"]))
-	if err != nil || msg["forward_origin"] != nil || flag(msg["is_automatic_forward"]) || msg["sender_chat"] != nil || flag(obj(msg["from"])["is_bot"]) {
+	if err != nil || !originalLotteryMessage(msg) {
 		return lotteryRecord{}, nil
 	}
 	r, err := b.lotteries.ByKeyword(b.group, keyword, time.Now().Unix())
@@ -308,7 +313,11 @@ func (b *Bot) publishLottery(r lotteryRecord) (err error) {
 	if err != nil {
 		return err
 	}
-	if err = b.lotteries.ReplaceCard(r.Chat, r.ID, r.Card, num(card["message_id"])); err != nil {
+	sentAt := num(card["date"])
+	if sentAt <= 0 {
+		sentAt = time.Now().Unix()
+	}
+	if err = b.lotteries.ReplaceCard(r.Chat, r.ID, r.Card, num(card["message_id"]), sentAt); err != nil {
 		return err
 	}
 	return b.lotteries.Published(r.Chat, r.ID, r.State, r.Count)

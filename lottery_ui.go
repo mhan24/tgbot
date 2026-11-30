@@ -98,7 +98,9 @@ func lotteryText(r lotteryRecord) string {
 	case r.Target > 0:
 		fmt.Fprintf(&text, "开奖条件：报满 %d 人", r.Target)
 	case r.Awaiting:
-		text.WriteString("开奖时间：全部会签后开始计时")
+		text.WriteString("开奖时间：全部会签并发布报名卡后开始计时")
+	case r.Card == 0 && r.Options.DurationSeconds > 0:
+		fmt.Fprintf(&text, "开奖时间：报名卡发布 %d 分钟后", r.Options.DurationSeconds/60)
 	default:
 		when := time.Unix(r.Deadline, 0).In(time.FixedZone("Asia/Shanghai", 8*3600))
 		fmt.Fprintf(&text, "开奖时间：%s（北京时间）", when.Format("2006-01-02 15:04:05"))

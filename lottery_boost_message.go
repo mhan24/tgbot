@@ -23,8 +23,7 @@ func (b *Bot) lotteryBoostMessage(msg M) (bool, error) {
 	user, where := obj(msg["from"]), obj(msg["chat"])
 	chat, uid, id := num(where["id"]), num(user["id"]), num(msg["message_id"])
 	if strings.TrimSpace(str(msg["text"])) != "喜+1" || chat >= 0 || (where["type"] != "group" && where["type"] != "supergroup") ||
-		uid <= 0 || uid == b.botID || id <= 0 || flag(user["is_bot"]) || msg["sender_chat"] != nil || msg["via_bot"] != nil ||
-		msg["forward_origin"] != nil || msg["forward_date"] != nil || msg["external_reply"] != nil || msg["edit_date"] != nil || flag(msg["is_automatic_forward"]) {
+		uid <= 0 || uid == b.botID || id <= 0 || msg["external_reply"] != nil || !originalLotteryMessage(msg) {
 		return false, nil
 	}
 	reply := obj(msg["reply_to_message"])

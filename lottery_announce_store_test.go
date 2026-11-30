@@ -55,7 +55,7 @@ func TestDrawQueuesOnlyItsPublishedRooms(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A fresh final result sent in place of a missing registration card counts as the notice.
-	if err = s.ReplaceCard(home, r.ID, 301, 303); err != nil {
+	if err = s.ReplaceCard(home, r.ID, 301, 303, 1001); err != nil {
 		t.Fatal(err)
 	}
 	exec("UPDATE lottery_partners SET card=401,done=1 WHERE lottery=? AND chat=-23", r.ID)

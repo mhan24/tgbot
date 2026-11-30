@@ -49,7 +49,7 @@ func TestLotteryCreationArguments(t *testing.T) {
 
 func TestLotteryCardDisplaysStatusAndButtons(t *testing.T) {
 	year := time.Now().UTC().Year() + 1
-	r := lotteryRecord{ID: 8, Prize: "<VIP> & 礼盒", Slots: 2, Deadline: time.Date(year, 1, 1, 18, 30, 5, 0, time.UTC).Unix(), Count: 0, State: "open"}
+	r := lotteryRecord{ID: 8, Card: 11, Prize: "<VIP> & 礼盒", Slots: 2, Deadline: time.Date(year, 1, 1, 18, 30, 5, 0, time.UTC).Unix(), Count: 0, State: "open"}
 	text := lotteryText(r)
 	for _, want := range []string{"&lt;VIP&gt; &amp; 礼盒", "#8", "中奖名额：2", "报名人数：0", strconv.Itoa(year) + "-01-02 02:30:05", "北京时间", "报名中", "头像对机器人可见"} {
 		if !strings.Contains(text, want) {

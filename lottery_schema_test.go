@@ -11,7 +11,8 @@ func TestUpgradeExistingDrawAndTickets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	_, err = db.Exec(`CREATE TABLE lotteries(
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE lotteries(
 		id INTEGER PRIMARY KEY,chat INTEGER,source_chat INTEGER,source INTEGER,card INTEGER DEFAULT 0,
 		prize TEXT NOT NULL, keyword TEXT NOT NULL DEFAULT '',slots INTEGER,deadline INTEGER,target INTEGER,entrants INTEGER DEFAULT 0,
 		state TEXT DEFAULT 'open',winners TEXT DEFAULT '[]',shown_state TEXT DEFAULT 'open',shown_count INTEGER DEFAULT 0,
@@ -71,5 +72,34 @@ func TestUpgradeExistingDrawAndTickets(t *testing.T) {
 	var violations int
 	if err := db.QueryRow("SELECT count(*) FROM pragma_foreign_key_check").Scan(&violations); err != nil || violations != 0 {
 		t.Fatal(violations, err)
+	}
+}
+
+func TestRecoverUnpublishedLotteryDuration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lottery.db")
+	s := testLotteryStore(t, path)
+	const group = -33
+	for source := int64(1); source <= 3; source++ {
+		if _, err := s.Create(group, source, source, "礼品", 1, 1, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO lottery_signings(lottery,duration,preview,expires) VALUES(1,1800,5,9);
+		INSERT INTO lottery_drafts(chat,owner,source,step,draw_when) VALUES(2,2,2,'closed','2h')`); err != nil {
+		t.Fatal(err)
+	}
+	s = testLotteryStore(t, path)
+	for i, seconds := range []int64{1800, 7200, 60} {
+		source := int64(i + 1)
+		r, err := s.Get(group, source)
+		if err != nil || r.Options.DurationSeconds != seconds {
+			t.Fatal("lost registration window", source, r.Options.DurationSeconds, err)
+		}
+		if err = s.ReplaceCard(group, r.ID, 0, 300+source, 10000); err != nil {
+			t.Fatal(err)
+		}
+		if r, err = s.Get(group, source); err != nil || r.Deadline != 10000+seconds {
+			t.Fatal("wrong first publication deadline", r, err)
+		}
 	}
 }

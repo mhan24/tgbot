@@ -56,10 +56,11 @@ func syncCommandMenus(api Telegram, group int64, sleep func(time.Duration)) (int
 	call := func(method string, data M) (any, error) {
 		for attempt := 1; ; attempt++ {
 			result, err := api.Call(method, data)
-			if err == nil || attempt == 4 {
+			var apiErr *APIError
+			if err == nil || attempt == 4 || errors.As(err, &apiErr) && (apiErr.Permanent() || apiErr.Code == 401) {
 				return result, err
 			}
-			sleep(time.Duration(attempt) * time.Second)
+			sleep(telegramRetryDelay(err, time.Duration(attempt)*time.Second))
 		}
 	}
 	scopes := []M{{"type": "default"}, {"type": "all_private_chats"}, {"type": "all_group_chats"},

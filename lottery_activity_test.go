@@ -248,6 +248,17 @@ func TestLotteryReferralRequiresVerifiedNewMembership(t *testing.T) {
 	join(24, "member", "left")
 	join(24, "left", "member")
 	count(1)
+
+	// Telegram can deliver the successful join after an approval response was lost.
+	open(25)
+	request(25, "https://t.me/+testCampaign")
+	verify(25)
+	if _, err := b.db.Exec("UPDATE verification SET approved=0 WHERE uid=25"); err != nil {
+		t.Fatal(err)
+	}
+	join(25, "left", "member")
+	join(25, "left", "member")
+	count(2)
 	if api.requests != 1 {
 		t.Fatal("campaign invite links were not reused")
 	}

@@ -50,7 +50,7 @@ func TestLotteryGroupKeywordEntries(t *testing.T) {
 	f.command(97, group, keyword)
 	f.command(98, group, keyword) // No longer a member.
 	f.click(card, 25, group, card.msg)
-	for _, source := range []string{"edited_message", "sender_chat", "bot", "caption", "forward", "before publication"} {
+	for _, source := range []string{"edited_message", "sender_chat", "bot", "caption", "forward", "via_bot", "before publication"} {
 		msg := M{"message_id": 1000 + f.seq, "chat": M{"id": group, "type": "supergroup"}, "from": M{"id": 26}, "text": keyword}
 		update := "message"
 		switch source {
@@ -60,6 +60,8 @@ func TestLotteryGroupKeywordEntries(t *testing.T) {
 			msg["sender_chat"] = M{"id": group}
 		case "bot":
 			msg["from"] = M{"id": 27, "is_bot": true}
+		case "via_bot":
+			msg["via_bot"] = M{"id": 37, "is_bot": true}
 		case "caption":
 			delete(msg, "text")
 			msg["caption"] = keyword
@@ -108,7 +110,7 @@ func TestLotteryKeywordModeration(t *testing.T) {
 	f := newLotteryChatTest(t)
 	const keyword = "群庆快乐"
 	f.keywordCard(keyword)
-	f.b.ai.typesafeKey = "test"
+	f.b.ai.key, f.b.ai.typesafeKey = "test", "test"
 	// Inspect queued moderation jobs directly instead of starting the HTTP workers.
 	f.b.ads.start.Do(func() {})
 
@@ -129,7 +131,8 @@ func TestLotteryKeywordModeration(t *testing.T) {
 	default:
 		t.Fatal("keyword with hidden link bypassed moderation")
 	}
-	if history := f.b.chatAI.recent; len(history) != 1 || history[0].id != id {
-		t.Fatalf("expected only the linked message in chat history: %v", history)
+	f.command(13, f.b.group, "今天读完了这本书。")
+	if history := f.b.chatAI.recent; len(history) != 1 || history[0].id == id {
+		t.Fatalf("expected only the ordinary message in chat history: %v", history)
 	}
 }

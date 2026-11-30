@@ -57,8 +57,41 @@ func TestUpstreamHTTPJSON(t *testing.T) {
 	}
 	_, err = httpJSON("GET", srv.URL+"/error", nil, header, time.Second)
 	var status *HTTPStatus
-	if !errors.As(err, &status) || status.Code != 429 || len([]rune(status.Detail)) != 300 {
+	if !errors.As(err, &status) || status.Code != 429 || strings.Contains(err.Error(), "错") {
 		t.Fatal(err)
+	}
+	if _, err := decodeObject(strings.NewReader("{}" + strings.Repeat(" ", 16<<20))); err == nil {
+		t.Fatal("accepted oversized response")
+	}
+}
+
+func TestUpstreamRedirectBoundaries(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("private request followed off-origin redirect")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/result", http.StatusTemporaryRedirect)
+		case "/result":
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+		}
+	}))
+	defer srv.Close()
+	header := map[string]string{"x-api-key": "fixture"}
+	if m, err := httpJSON("POST", srv.URL+"/same", M{"query": "fixture"}, header, time.Second); err != nil || !flag(m["ok"]) {
+		t.Fatalf("same-origin redirect: %v, %v", m, err)
+	}
+	if _, err := httpJSON("POST", srv.URL+"/external", M{"query": "fixture"}, header, time.Second); err == nil {
+		t.Fatal("accepted off-origin redirect")
+	}
+	api := NewTelegram("fixture")
+	api.fileBase = srv.URL + "/"
+	if _, err := api.Download("external"); err == nil {
+		t.Fatal("accepted external download redirect")
 	}
 }
 
@@ -72,6 +105,9 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 			fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"wait","parameters":{"retry_after":11}}`)
 		case "/secret/broken":
 			fmt.Fprint(w, `{"ok":true}`)
+		case "/secret/revoked":
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"ok":false}`)
 		case "/secret/download":
 			fmt.Fprint(w, "image")
 		default:
@@ -90,7 +126,7 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		code      int
 		wait      int
 		permanent bool
-	}{{"busy", 429, 11, false}, {"broken", 503, 5, false}, {"bad", 403, 5, true}} {
+	}{{"busy", 429, 11, false}, {"broken", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
 		_, err := api.Call(tc.method, nil)
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != tc.code || apiErr.RetryAfter != tc.wait || apiErr.Permanent() != tc.permanent || strings.Contains(err.Error(), "/secret/") {
@@ -115,6 +151,27 @@ func TestEightSignificantDecimalDigits(t *testing.T) {
 		r, _ := new(big.Rat).SetString(raw)
 		if got := formatRate(r); got != want {
 			t.Errorf("format(%s) = %s; want %s", raw, got, want)
+		}
+	}
+}
+
+func TestExchangeMissingTimestampAndExactInput(t *testing.T) {
+	db := queryToolDB(t)
+	service, err := NewExchange(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("INSERT INTO rates VALUES('USD',0,?,?)", time.Now().Unix(), `{"USD":1,"CNY":7,"BAD":"1e500","EMPTY":null}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := service.Convert([]string{"123456789", "USD", "CNY"})
+	if err != nil || !strings.HasPrefix(got, "123456789 USD = 864197520 CNY") || !strings.Contains(got, "数据时间：来源未提供") {
+		t.Fatal(got, err)
+	}
+	for _, code := range []string{"BAD", "EMPTY"} {
+		if _, err := service.Convert([]string{"USD", code}); !errors.Is(err, errRateUnavailable) {
+			t.Fatalf("invalid rate %s: %v", code, err)
 		}
 	}
 }
@@ -193,7 +250,20 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 	}))
 	defer srv.Close()
 	b.url = srv.URL + "/"
-	_, err = db.Exec("INSERT INTO bin_cache VALUES(?,?,?)", "45717360", time.Now().Unix(), `{"v":1,"scheme":"old"}`)
+	if _, err := b.Query([]string{"card45717360"}); err == nil || err.Error() != binUsage || calls != 0 {
+		t.Fatal("accepted nonnumeric BIN")
+	}
+	for _, tc := range []struct {
+		data     M
+		expected string
+	}{
+		{M{"prepaid": nil}, "未知"}, {M{"prepaid": false}, "×"}, {M{"prepaid": true}, "✓"},
+	} {
+		if output := normalizeBin(tc.data).format("123456"); !strings.Contains(output, "预付卡："+tc.expected) || !strings.Contains(output, "商业卡：未知") {
+			t.Errorf("missing flags in %s", output)
+		}
+	}
+	_, err = db.Exec("INSERT INTO bin_cache VALUES(?,?,?)", "45717360", time.Now().Unix(), `{"v":2,"scheme":"old","prepaid":false}`)
 	if err != nil {
 		t.Fatal(err)
 	}

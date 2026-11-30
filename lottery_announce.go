@@ -37,12 +37,18 @@ func lotteryAnnouncementText(r lotteryRecord) string {
 	return text.String()
 }
 
+func lotteryCardLink(chat, card int64) string {
+	if chat >= -1000000000000 || card <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://t.me/c/%d/%d", -1000000000000-chat, card)
+}
+
 func (b *Bot) sendLotteryAnnouncement(a lotteryAnnouncement, r lotteryRecord) (int64, error) {
 	text := lotteryAnnouncementText(r)
 	params := M{"chat_id": a.Chat, "parse_mode": "HTML", "link_preview_options": M{"is_disabled": true}}
-	if a.Chat < -1000000000000 {
-		// Channel and supergroup message links use the underlying channel ID.
-		text += fmt.Sprintf("\n\n<a href=\"https://t.me/c/%d/%d\">查看原抽奖卡</a>", -1000000000000-a.Chat, a.Card)
+	if link := lotteryCardLink(a.Chat, a.Card); link != "" {
+		text += fmt.Sprintf("\n\n<a href=\"%s\">查看原抽奖卡</a>", link)
 	} else {
 		params["reply_parameters"] = M{"message_id": a.Card, "allow_sending_without_reply": true}
 	}
