@@ -46,29 +46,40 @@ func newVerification(b *Bot) (*Verification, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := b.db.Query("SELECT * FROM verification LIMIT 0")
-	if err != nil {
+	if err := checkVerificationSchema(b.db); err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-	got, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	want := strings.Split(verifyColumns, ",")
-	present := make(map[string]bool, len(got))
-	for _, name := range got {
-		present[name] = true
-	}
-	for _, name := range want {
-		if !present[name] {
-			return nil, fmt.Errorf("incompatible verification schema: missing %s", name)
-		}
-	}
-	if len(got) != len(want) {
-		return nil, errors.New("incompatible verification schema: unexpected columns")
 	}
 	return &Verification{b}, nil
+}
+
+// A fresh configuration has no verification table until the bot first starts.
+func checkVerificationSchema(db *sql.DB) error {
+	rows, err := db.Query("SELECT name FROM pragma_table_info('verification')")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	present := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil || len(present) == 0 {
+		return err
+	}
+	want := strings.Split(verifyColumns, ",")
+	for _, name := range want {
+		if !present[name] {
+			return fmt.Errorf("incompatible verification schema: missing %s", name)
+		}
+	}
+	if len(present) != len(want) {
+		return errors.New("incompatible verification schema: unexpected columns")
+	}
+	return nil
 }
 
 type verificationRow struct {

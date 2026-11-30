@@ -182,3 +182,23 @@ func TestConcurrentSettingsEditsValidateCommittedPair(t *testing.T) {
 		t.Fatal("inconsistent group and channel", err)
 	}
 }
+
+func TestPreflightRejectsIncompatibleVerificationWithoutMutatingSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bot.sqlite3")
+	db, err := openDB(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("INSERT INTO settings VALUES('GROUP_ID','-10'); CREATE TABLE verification(uid INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	err = runCLI(path, []string{"--check"})
+	if err == nil || !strings.Contains(err.Error(), "incompatible verification schema") {
+		t.Fatal(err)
+	}
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables); err != nil || tables != 2 {
+		t.Fatal("preflight mutated schema", tables, err)
+	}
+}
