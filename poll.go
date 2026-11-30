@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -73,11 +72,7 @@ func (b *Bot) maintenance() {
 		}
 		after := task.period
 		if err := task.run(); err != nil {
-			after = 30 * time.Second
-			var apiErr *APIError
-			if errors.As(err, &apiErr) {
-				after = max(after, time.Duration(apiErr.RetryAfter)*time.Second)
-			}
+			after = telegramRetryDelay(err, 30*time.Second)
 			log.Printf("maintenance %s: %v", task.name, err)
 		}
 		b.maintenanceAt[task.name] = time.Now().Add(after)
@@ -117,10 +112,34 @@ func (b *Bot) checkpoint(update M, started int64) error {
 	if _, err = tx.Exec("INSERT OR IGNORE INTO processed(id) VALUES(?)", id); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(key,value) VALUES('offset',?)", id+1); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(key,value) VALUES('offset',?),('offset_updated',?)", id+1, time.Now().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// After a week of inactivity Telegram can choose a lower update ID. Offsets
+// older than Telegram's 24-hour retention can safely be discarded beforehand.
+func (b *Bot) pollCursor(now int64) (offset, updated int64, err error) {
+	err = b.db.QueryRow(`SELECT COALESCE((SELECT value FROM meta WHERE key='offset'),0),
+		COALESCE((SELECT value FROM meta WHERE key='offset_updated'),0)`).Scan(&offset, &updated)
+	if err != nil || offset == 0 || updated > now-48*60*60 {
+		return
+	}
+	// On the first upgrade the age of the checkpoint is unknown. Re-read
+	// queued updates from offset zero, retaining the existing deduplication.
+	if updated == 0 {
+		return 0, 0, nil
+	}
+	tx, err := b.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("DELETE FROM processed; DELETE FROM meta WHERE key IN ('offset','offset_updated')"); err != nil {
+		return 0, 0, err
+	}
+	return 0, 0, tx.Commit()
 }
 
 // A single outstanding getUpdates call leaves the event loop free to process web
@@ -129,11 +148,12 @@ func (b *Bot) poll(ctx context.Context) error {
 	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?)", time.Now().Unix()); err != nil {
 		return err
 	}
-	var started, offset int64
+	var started int64
 	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
 		return err
 	}
-	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='offset'").Scan(&offset); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	offset, updated, err := b.pollCursor(time.Now().Unix())
+	if err != nil {
 		return err
 	}
 	result := make(chan pollResult, 1)
@@ -150,6 +170,13 @@ func (b *Bot) poll(ctx context.Context) error {
 		case <-tick.C:
 			b.maintenance()
 		case <-next.C:
+			now := time.Now().Unix()
+			if offset != 0 && updated <= now-48*60*60 {
+				offset, updated, err = b.pollCursor(now)
+				if err != nil {
+					return err
+				}
+			}
 			go func(from int64) {
 				params := M{"offset": from, "timeout": 20, "allowed_updates": []string{"message", "edited_message", "chat_member", "chat_join_request", "callback_query"}}
 				var r any
@@ -176,6 +203,7 @@ func (b *Bot) poll(ctx context.Context) error {
 						break
 					}
 					offset = num(update["update_id"]) + 1
+					updated = time.Now().Unix()
 					select {
 					case job := <-b.jobs:
 						b.finish(job)
@@ -188,11 +216,11 @@ func (b *Bot) poll(ctx context.Context) error {
 			}
 			var delay time.Duration
 			if err != nil {
-				delay = 5 * time.Second
 				var apiErr *APIError
-				if errors.As(err, &apiErr) {
-					delay = time.Duration(min(max(apiErr.RetryAfter, 3), 60)) * time.Second
+				if errors.As(err, &apiErr) && apiErr.Code == 401 {
+					return err
 				}
+				delay = telegramRetryDelay(err, 5*time.Second)
 				log.Printf("poll: %v; retry in %s", err, delay)
 			}
 			next.Reset(delay)
@@ -222,8 +250,11 @@ func (b *Bot) run(ctx context.Context) error {
 	stopped := make(chan error, 1)
 	go func() { err := server.Serve(listener); stopped <- err; cancel() }()
 	log.Printf("Started %s", b.status())
+	b.ai.ctx = ctx
 	err = b.poll(ctx)
+	cancel()
 	server.Close()
+	b.chatAI.workers.Wait()
 	if serveErr := <-stopped; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("verification HTTP: %w", serveErr)
 	}

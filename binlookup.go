@@ -47,7 +47,7 @@ type binPayload struct {
 	Scheme    string `json:"scheme"`
 	Brand     string `json:"brand"`
 	Type      string `json:"type"`
-	Prepaid   bool   `json:"prepaid"`
+	Prepaid   *bool  `json:"prepaid"`
 	Country   string `json:"country"`
 	Emoji     string `json:"emoji"`
 	Alpha2    string `json:"alpha2"`
@@ -67,9 +67,13 @@ func cleanBinValue(v any) string {
 
 func normalizeBin(data M) binPayload {
 	c, b := obj(data["country"]), obj(data["bank"])
+	var prepaid *bool
+	if value, ok := data["prepaid"].(bool); ok {
+		prepaid = &value
+	}
 	return binPayload{
-		Version: 2, Scheme: cleanBinValue(data["scheme"]), Brand: cleanBinValue(data["brand"]),
-		Type: cleanBinValue(data["type"]), Prepaid: flag(data["prepaid"]),
+		Version: 3, Scheme: cleanBinValue(data["scheme"]), Brand: cleanBinValue(data["brand"]),
+		Type: cleanBinValue(data["type"]), Prepaid: prepaid,
 		Country: cleanBinValue(c["name"]), Emoji: cleanBinValue(c["emoji"]),
 		Alpha2: cleanBinValue(c["alpha2"]), Currency: cleanBinValue(c["currency"]),
 		BankName: cleanBinValue(b["name"]), BankURL: cleanBinValue(b["url"]), BankPhone: cleanBinValue(b["phone"]),
@@ -82,6 +86,8 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		for _, r := range arg {
 			if r >= '0' && r <= '9' {
 				digits.WriteRune(r)
+			} else if r != '-' && !unicode.IsSpace(r) {
+				return "", errors.New(binUsage)
 			}
 		}
 	}
@@ -97,7 +103,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	err := b.db.QueryRow("SELECT fetched,payload FROM bin_cache WHERE bin=?", number).Scan(&fetched, &raw)
 	if err == nil {
 		var cached binPayload
-		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.Version == 2 && cached.Scheme != "" {
+		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.Version == 3 && cached.Scheme != "" {
 			return cached.format(number), nil
 		}
 		if _, err = b.db.Exec("DELETE FROM bin_cache WHERE bin=?", number); err != nil {
@@ -122,10 +128,10 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		}
 		return "", errBinUnavailable
 	}
-	if str(data["scheme"]) == "" {
+	p := normalizeBin(data)
+	if p.Scheme == "" {
 		return "", notListed
 	}
-	p := normalizeBin(data)
 	encoded, err := json.Marshal(p)
 	if err != nil {
 		return "", errBinUnavailable
@@ -178,12 +184,19 @@ func (p binPayload) format(number string) string {
 	if alpha == "" {
 		alpha = "-"
 	}
+	prepaid, commercial := "未知", "未知"
+	if p.Prepaid != nil {
+		prepaid = mark(*p.Prepaid)
+	}
+	if p.Brand != "" {
+		commercial = mark(binCommercial.MatchString(p.Brand))
+	}
 	lines := []string{"💳 卡头检测",
 		fmt.Sprintf("🔢卡头：%s 🔳品牌：%s", number, show(binTitle(p.Scheme))),
 		fmt.Sprintf("🔖类型：%s 💹等级：%s", show(kind), show(binTitle(binLevels.FindString(p.Brand)))),
 		fmt.Sprintf("🗺国家：%s %s（%s） 💸货币：%s", html.EscapeString(p.Emoji), show(country), html.EscapeString(alpha), show(currency)),
 		"🏦银行：" + show(p.BankName),
-		fmt.Sprintf("💰预付卡：%s 🧾商业卡：%s", mark(p.Prepaid), mark(binCommercial.MatchString(p.Brand))),
+		fmt.Sprintf("💰预付卡：%s 🧾商业卡：%s", prepaid, commercial),
 	}
 	if p.BankURL != "" {
 		lines = append(lines, "发卡行网址："+show(p.BankURL))

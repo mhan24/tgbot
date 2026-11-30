@@ -9,7 +9,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func (s *lotteryStore) Create(chat, sourceChat, source int64, prize string, slots int, deadline, target int64) (lotteryRecord, error) {
+	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target, "", "{}", 0)
+	if err != nil {
+		return lotteryRecord{}, err
+	}
+	return scanLottery(s.db.QueryRow(lotteryBySource, chat, sourceChat, source))
+}
+
+func (s *lotteryStore) SetCard(chat, id, card int64) error {
+	return s.ReplaceCard(chat, id, 0, card, time.Now().Unix())
+}
 
 func testLotteryStore(t *testing.T, path string) *lotteryStore {
 	t.Helper()
@@ -54,7 +67,7 @@ func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
 	if err := s.SetCard(chat, first.ID, 201); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("stale publication replaced an existing card", err)
 	}
-	if err := s.ReplaceCard(chat, first.ID, 200, 201); err != nil {
+	if err := s.ReplaceCard(chat, first.ID, 200, 201, 999); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ByCard(chat, 200); !errors.Is(err, sql.ErrNoRows) {
@@ -87,8 +100,8 @@ func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
 	if ids, err := s.Dirty(chat); err != nil || slices.Contains(ids, first.ID) {
 		t.Fatal("synchronized signup card still queued", ids, err)
 	}
-	if ids, err := s.Due(chat, 1000, 0); err != nil || len(ids) != 3 {
-		t.Fatal("due draw with or without card not scheduled", ids, err)
+	if ids, err := s.Due(chat, 1000, 0); err != nil || !slices.Equal(ids, []int64{first.ID}) {
+		t.Fatal("only published draws should be scheduled", ids, err)
 	}
 	markTestEntrantsWithPhotos(t, s, first.ID)
 	finished, err := s.Finish(chat, first.ID, true, 1000)
@@ -192,6 +205,9 @@ func TestLotteryStoreCancelAndEmptyDraw(t *testing.T) {
 		}
 		now := int64(900)
 		if i != 0 {
+			if err := s.SetCard(-1, r.ID, 5); err != nil {
+				t.Fatal(err)
+			}
 			now = 1000
 		}
 		r, err = s.Finish(-1, r.ID, i == 0, now)
@@ -210,7 +226,7 @@ func TestLotteryStoreCancelAndEmptyDraw(t *testing.T) {
 func TestLotteryStoreAddsKeywordToExistingDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lottery.db")
 	s := testLotteryStore(t, path)
-	draw, err := s.Create(-1, 10, 100, "礼物", 1, 1000, 0)
+	draw, err := s.Create(-1, 10, 100, "礼物", 1, 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}

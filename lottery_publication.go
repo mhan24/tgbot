@@ -41,6 +41,19 @@ func (r lotteryRecord) HasPublicationNotice() bool {
 	return r.PublicationChat() != r.Chat || r.Options.PublishChannel != 0 || len(r.Options.Partners) > 0
 }
 
+func canAuthorizeLottery(member M, channel, pin bool) bool {
+	if member["status"] == "creator" {
+		return true
+	}
+	if !isAdmin(member) {
+		return false
+	}
+	if channel {
+		return flag(member["can_post_messages"]) && (!pin || flag(member["can_edit_messages"]))
+	}
+	return !pin || flag(member["can_pin_messages"])
+}
+
 // Approval is checked against Telegram at confirmation, never accepted from button data or saved user input.
 func (b *Bot) publicationApprovals(o lotteryOptions, owner int64) (map[int64]bool, error) {
 	r := lotteryRecord{Chat: b.group, Options: o}
@@ -59,6 +72,13 @@ func (b *Bot) publicationApprovals(o lotteryOptions, owner int64) (map[int64]boo
 			if o.Pin {
 				if err := b.validateLotteryPin(chat); err != nil {
 					return nil, err
+				}
+				member, err := b.member(chat, owner)
+				if err != nil {
+					return nil, errors.New("暂时无法核实你在主群的置顶权限，请重试。")
+				}
+				if !canAuthorizeLottery(member, false, true) {
+					return nil, errors.New("请让有置顶权限的主群管理员发起，或将报名卡改为不置顶。")
 				}
 			} else if o.PublishSet {
 				bot, err := b.member(chat, b.botID)
@@ -94,22 +114,22 @@ func (b *Bot) publicationApprovals(o lotteryOptions, owner int64) (map[int64]boo
 			}
 			return nil, fmt.Errorf("暂时无法核对你在 %d 的管理员身份，请重试。", chat)
 		}
-		approved[chat] = isAdmin(member)
+		approved[chat] = canAuthorizeLottery(member, info["type"] == "channel", o.Pin)
 	}
 	return approved, nil
 }
 
-func initLotteryPublication(tx *sql.Tx, r lotteryRecord, owner, duration, preview int64, approvals map[int64]bool) (bool, error) {
+func initLotteryPublication(tx *sql.Tx, r lotteryRecord, owner, preview int64, approvals map[int64]bool) (bool, error) {
 	if r.PublicationChat() >= 0 || len(r.Options.Partners) > 5 || (r.Options.PublishSet && r.Options.PublishChannel != 0 && r.Options.PublishChat == r.Options.PublishChannel) {
 		return false, errors.New("请检查发布群和发布频道。")
 	}
 	if !r.HasPublicationNotice() {
 		return false, nil
 	}
-	if duration < 0 || preview <= 0 || owner <= 0 {
+	if preview <= 0 || owner <= 0 {
 		return false, errors.New("invalid publication settings")
 	}
-	if _, err := tx.Exec("INSERT INTO lottery_signings(lottery,duration,preview,expires) VALUES(?,?,?,unixepoch()+604800)", r.ID, duration, preview); err != nil {
+	if _, err := tx.Exec("INSERT INTO lottery_signings(lottery,duration,preview,expires) VALUES(?,?,?,unixepoch()+604800)", r.ID, r.Options.DurationSeconds, preview); err != nil {
 		return false, err
 	}
 	awaiting := false

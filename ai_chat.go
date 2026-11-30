@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sort"
@@ -13,12 +14,18 @@ import (
 const maxAIImageBytes = 5 * 1024 * 1024
 
 type historyEntry struct {
-	id           int64
+	id, thread   int64
 	author, text string
+}
+
+type aiHistory struct {
+	quote string   // Only explicitly quoted text is eligible for external search.
+	lines []string // Same-topic context for the answer model.
 }
 
 type ChatAI struct {
 	b       *Bot
+	workers sync.WaitGroup
 	recent  []historyEntry // Only accessed by the update loop, for the one managed group.
 	mu      sync.Mutex
 	last    map[int64]time.Time
@@ -42,6 +49,9 @@ func displayName(user M) string {
 }
 
 func (c *ChatAI) Remember(message M) {
+	if !c.b.ai.Enabled() {
+		return
+	}
 	sender := obj(message["from"])
 	text := strings.TrimSpace(str(message["text"]))
 	if num(obj(message["chat"])["id"]) != c.b.group || text == "" || strings.HasPrefix(text, "/") ||
@@ -52,15 +62,19 @@ func (c *ChatAI) Remember(message M) {
 	if len(c.recent) > 0 && c.recent[len(c.recent)-1].id == id {
 		return
 	}
-	c.recent = append(c.recent, historyEntry{id, displayName(sender), clipRunes(text, 500)})
+	c.recent = append(c.recent, historyEntry{id, num(message["message_thread_id"]), displayName(sender), clipRunes(text, 500)})
 	if len(c.recent) > 10 {
 		c.recent = c.recent[len(c.recent)-10:]
 	}
 }
 
 func aiImageID(message M) string {
-	if photos := list(message["photo"]); len(photos) > 0 {
-		return str(obj(photos[len(photos)-1])["file_id"])
+	photos := list(message["photo"])
+	for i := len(photos) - 1; i >= 0; i-- {
+		photo := obj(photos[i])
+		if id := str(photo["file_id"]); id != "" && num(photo["file_size"]) <= maxAIImageBytes {
+			return id
+		}
 	}
 	doc := obj(message["document"])
 	size := num(doc["file_size"])
@@ -70,12 +84,10 @@ func aiImageID(message M) string {
 	return ""
 }
 
-func (c *ChatAI) history(message M) []string {
+func (c *ChatAI) history(message M) aiHistory {
 	quoted := obj(message["reply_to_message"])
-	id := num(quoted["message_id"])
-	if id == 0 {
-		id = num(message["message_id"])
-	}
+	quoteID, id := num(quoted["message_id"]), num(message["message_id"])
+	thread := num(message["message_thread_id"])
 	text := str(quoted["text"])
 	if text == "" {
 		text = str(quoted["caption"])
@@ -90,11 +102,11 @@ func (c *ChatAI) history(message M) []string {
 	}
 	var recent []string
 	for _, entry := range c.recent {
-		if entry.id != id {
+		if entry.thread == thread && entry.id != quoteID && entry.id != id {
 			recent = append(recent, "[聊天] "+entry.author+"："+entry.text)
 		}
 	}
-	return append(lines, recent[max(0, len(recent)-5):]...)
+	return aiHistory{quote: text, lines: append(lines, recent[max(0, len(recent)-5):]...)}
 }
 
 // Telegram entity positions are offsets in UTF-16, not byte indices in UTF-8.
@@ -160,27 +172,51 @@ func (c *ChatAI) MentionQuestion(message M) (string, bool) {
 	return strings.Trim(strings.Join(strings.Fields(out.String()), " "), " ，。,:：!！?？~～"), true
 }
 
-func (c *ChatAI) thinking(chat, id int64) bool {
+func (c *ChatAI) call(method string, p M) (any, error) {
+	if err := c.b.ai.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if client, ok := c.b.api.(interface {
+		CallContext(context.Context, string, M) (any, error)
+	}); ok {
+		return client.CallContext(c.b.ai.ctx, method, p)
+	}
+	return c.b.call(method, p)
+}
+
+func (c *ChatAI) thinking(chat, id int64, reply M) bool {
 	if id == 0 {
 		return false
 	}
 	if sticker := strings.TrimSpace(c.b.cfg["AI_THINKING_STICKER"]); sticker != "" {
-		_, err := c.b.call("sendSticker", M{"chat_id": chat, "sticker": sticker, "reply_to_message_id": id, "allow_sending_without_reply": true})
+		args := M{"chat_id": chat, "sticker": sticker}
+		for k, v := range reply {
+			args[k] = v
+		}
+		_, err := c.call("sendSticker", args)
 		if err == nil {
 			return false
 		}
 	}
-	_, err := c.b.call("setMessageReaction", M{"chat_id": chat, "message_id": id, "reaction": []M{{"type": "emoji", "emoji": "🤔"}}})
+	_, err := c.call("setMessageReaction", M{"chat_id": chat, "message_id": id, "reaction": []M{{"type": "emoji", "emoji": "🤔"}}})
 	return err == nil
 }
 
 func (c *ChatAI) image(id string) []byte {
-	result, err := c.b.call("getFile", M{"file_id": id})
+	result, err := c.call("getFile", M{"file_id": id})
 	info := obj(result)
 	if err != nil || num(info["file_size"]) > maxAIImageBytes || str(info["file_path"]) == "" {
 		return nil
 	}
-	data, err := c.b.api.Download(str(info["file_path"]))
+	path := str(info["file_path"])
+	var data []byte
+	if client, ok := c.b.api.(interface {
+		DownloadContext(context.Context, string) ([]byte, error)
+	}); ok {
+		data, err = client.DownloadContext(c.b.ai.ctx, path)
+	} else {
+		data, err = c.b.api.Download(path)
+	}
 	if err != nil || len(data) > maxAIImageBytes {
 		return nil
 	}
@@ -212,6 +248,13 @@ func (c *ChatAI) admit(uid int64) string {
 func (c *ChatAI) Reply(message M, question string) error {
 	chat, id := num(obj(message["chat"])["id"]), num(message["message_id"])
 	uid := num(obj(message["from"])["id"])
+	reply := M{}
+	if id != 0 {
+		reply["reply_parameters"] = M{"message_id": id, "allow_sending_without_reply": true}
+	}
+	if thread := num(message["message_thread_id"]); thread != 0 {
+		reply["message_thread_id"] = thread
+	}
 	refusal := ""
 	switch {
 	case strings.TrimSpace(question) == "":
@@ -222,45 +265,58 @@ func (c *ChatAI) Reply(message M, question string) error {
 		refusal = c.admit(uid)
 	}
 	if refusal != "" {
-		_, err := c.b.send(chat, refusal)
+		_, err := c.b.send(chat, refusal, reply)
 		return err
 	}
-	reacted := c.thinking(chat, id)
 	history := c.history(message)
 	imageID := aiImageID(message)
 	if imageID == "" {
 		imageID = aiImageID(obj(message["reply_to_message"]))
 	}
+	c.workers.Add(1)
 	go func() {
-		c.slots <- struct{}{}
+		defer c.workers.Done()
 		defer func() {
-			<-c.slots
 			c.mu.Lock()
 			c.running--
 			c.mu.Unlock()
 		}()
+		select {
+		case <-c.b.ai.ctx.Done():
+			return
+		case c.slots <- struct{}{}:
+		}
+		defer func() { <-c.slots }()
+		if c.b.ai.ctx.Err() != nil {
+			return
+		}
+		reacted := c.thinking(chat, id, reply)
 		var image []byte
 		if imageID != "" {
 			image = c.image(imageID)
 			if len(image) == 0 {
-				history = append(history, "[系统提示] 图片下载失败，本次回答看不到图片内容。")
+				history.lines = append(history.lines, "图片下载失败，本次回答看不到图片内容。")
 			}
 		}
 		parts, err := c.b.ai.Ask(question, history, image)
+		if c.b.ai.ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			parts = []string{"⚠️ " + err.Error()}
 		}
-		reply := M{}
-		if id != 0 {
-			reply = M{"reply_to_message_id": id, "allow_sending_without_reply": true}
-		}
 		for _, part := range parts {
-			if _, err := c.b.send(chat, part, reply); err != nil {
+			reply["chat_id"], reply["text"], reply["parse_mode"] = chat, part, "HTML"
+			if _, err := c.call("sendMessage", reply); err != nil {
+				if c.b.ai.ctx.Err() != nil {
+					return
+				}
 				log.Print("AI answer delivery failed")
+				break
 			}
 		}
 		if reacted {
-			_, _ = c.b.call("setMessageReaction", M{"chat_id": chat, "message_id": id, "reaction": []M{}})
+			_, _ = c.call("setMessageReaction", M{"chat_id": chat, "message_id": id, "reaction": []M{}})
 		}
 	}()
 	return nil

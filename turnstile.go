@@ -40,7 +40,7 @@ func validateTurnstile(cfg map[string]string) error {
 	if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil ||
 		strings.ContainsAny(raw, "\\?#") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 ||
 		cfg["TURNSTILE_SITE_KEY"] == "" || cfg["TURNSTILE_SECRET_KEY"] == "" || cfg["TELEGRAM_BOT_TOKEN"] == "" {
-		return errors.New("Turnstile requires an HTTPS verification URL, site key, secret and bot token")
+		return errors.New("configure an HTTPS verification URL, Turnstile site key and secret, and bot token")
 	}
 	if target.Port() != "" {
 		port, err := strconv.Atoi(target.Port())
@@ -72,7 +72,7 @@ func telegramWebUser(initData, token string, now time.Time) (int64, bool) {
 		rawKey, rawValue, ok := strings.Cut(pair, "=")
 		key, err1 := url.QueryUnescape(rawKey)
 		value, err2 := url.QueryUnescape(rawValue)
-		if !ok || err1 != nil || err2 != nil {
+		if !ok || err1 != nil || err2 != nil || key == "" || strings.ContainsAny(key, "=\r\n") || strings.ContainsAny(value, "\r\n") {
 			return 0, false
 		}
 		if _, duplicate := fields[key]; duplicate {
@@ -146,7 +146,7 @@ func newTurnstileHandler(cfg map[string]string, complete func(int64, string) (in
 	return &verificationHTTP{path: path, host: strings.ToLower(target.Hostname()),
 		page:  strings.ReplaceAll(verificationPage, "__SITE_KEY__", html.EscapeString(cfg["TURNSTILE_SITE_KEY"])),
 		token: cfg["TELEGRAM_BOT_TOKEN"], secret: cfg["TURNSTILE_SECRET_KEY"], siteverify: cfSiteverify,
-		client: &http.Client{Timeout: 8 * time.Second}, complete: complete, slots: make(chan struct{}, 24)}, nil
+		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: sameOriginRedirect}, complete: complete, slots: make(chan struct{}, 24)}, nil
 }
 
 func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {

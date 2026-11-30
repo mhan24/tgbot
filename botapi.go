@@ -25,7 +25,7 @@ func NewTelegram(token string) *TelegramAPI {
 	return &TelegramAPI{
 		base:     "https://api.telegram.org/bot" + token + "/",
 		fileBase: "https://api.telegram.org/file/bot" + token + "/",
-		client:   &http.Client{Timeout: 45 * time.Second},
+		client:   &http.Client{Timeout: 45 * time.Second, CheckRedirect: sameOriginRedirect},
 	}
 }
 
@@ -64,26 +64,35 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 		return nil, &APIError{method, 503, "Network failure", 5}
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return nil, &APIError{method, res.StatusCode, "Unexpected redirect", 5}
+	}
 	reply, err := decodeObject(res.Body)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if res.StatusCode >= 400 {
 			return nil, &APIError{method, res.StatusCode, "HTTP error", 5}
 		}
 		return nil, &APIError{method, 503, "Invalid API response", 5}
 	}
 	if !flag(reply["ok"]) || res.StatusCode >= 400 {
-		description, ok := reply["description"].(string)
-		if !ok {
-			return nil, &APIError{method, 503, "Invalid API response", 5}
+		code := res.StatusCode
+		if code < 400 {
+			code = int(num(reply["error_code"]))
+			if code < 400 || code > 599 {
+				code = 503
+			}
 		}
-		code := int(num(reply["error_code"]))
-		if code == 0 {
-			code = res.StatusCode
+		description := clipRunes(str(reply["description"]), 300)
+		if description == "" {
+			description = "Invalid API response"
 		}
 		wait := 5
 		if v := obj(reply["parameters"])["retry_after"]; v != nil {
-			if seconds, e := strconv.Atoi(fmt.Sprint(v)); e == nil {
-				wait = max(1, seconds)
+			if seconds, e := strconv.Atoi(fmt.Sprint(v)); e == nil && seconds > 0 && int64(seconds) <= (1<<63-1)/int64(time.Second) {
+				wait = seconds
 			}
 		}
 		return nil, &APIError{method, code, description, wait}
@@ -96,7 +105,15 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 }
 
 func (a *TelegramAPI) Download(filePath string) ([]byte, error) {
-	res, err := a.client.Get(a.fileBase + filePath)
+	return a.DownloadContext(context.Background(), filePath)
+}
+
+func (a *TelegramAPI) DownloadContext(ctx context.Context, filePath string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.fileBase+filePath, nil)
+	if err != nil {
+		return nil, &APIError{"download", 503, "Invalid Telegram URL", 5}
+	}
+	res, err := a.client.Do(req)
 	if err != nil {
 		return nil, &APIError{"download", 503, "Network failure", 5}
 	}
@@ -105,12 +122,11 @@ func (a *TelegramAPI) Download(filePath string) ([]byte, error) {
 		return nil, &APIError{"download", res.StatusCode, "File download failed", 5}
 	}
 	// AI attachments are limited to 5 MiB even when Telegram did not report a size.
-	const limit = 5 << 20
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxAIImageBytes+1))
 	if err != nil {
 		return nil, &APIError{"download", 503, "File download failed", 5}
 	}
-	if len(b) > limit {
+	if len(b) > maxAIImageBytes {
 		return nil, &APIError{"download", 413, "File exceeds image size limit", 5}
 	}
 	return b, nil

@@ -44,14 +44,6 @@ func scanLottery(row *sql.Row) (lotteryRecord, error) {
 	return r, err
 }
 
-func (s *lotteryStore) Create(chat, sourceChat, source int64, prize string, slots int, deadline, target int64) (lotteryRecord, error) {
-	_, err := s.db.Exec(lotteryInsert, chat, sourceChat, source, prize, slots, deadline, target, "", "{}", 0)
-	if err != nil {
-		return lotteryRecord{}, err
-	}
-	return scanLottery(s.db.QueryRow(lotteryBySource, chat, sourceChat, source))
-}
-
 func (s *lotteryStore) Get(chat, id int64) (lotteryRecord, error) {
 	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND id=?", chat, id))
 }
@@ -69,17 +61,16 @@ func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lottery
 		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)`, chat, keyword, now))
 }
 
-func (s *lotteryStore) SetCard(chat, id, card int64) error {
-	return s.ReplaceCard(chat, id, 0, card)
-}
-
-func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard int64) error {
-	if oldCard < 0 || newCard <= 0 {
+func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard, sentAt int64) error {
+	if oldCard < 0 || newCard <= 0 || sentAt <= 0 {
 		return errors.New("invalid lottery card ID")
 	}
 	var bound int64
-	return s.db.QueryRow(`UPDATE lotteries SET card=?,published_at=CASE WHEN published_at=0 THEN unixepoch() ELSE published_at END WHERE chat=? AND id=? AND card IN (?,?)
-		RETURNING card`, newCard, chat, id, oldCard, newCard).Scan(&bound)
+	return s.db.QueryRow(`UPDATE lotteries SET card=?,
+		published_at=CASE WHEN card=0 THEN ? ELSE published_at END,
+		deadline=CASE WHEN card=0 AND deadline>0 AND json_extract(options,'$.DurationSeconds')>0
+			THEN ?+json_extract(options,'$.DurationSeconds') ELSE deadline END
+		WHERE chat=? AND id=? AND card IN (?,?) RETURNING card`, newCard, sentAt, sentAt, chat, id, oldCard, newCard).Scan(&bound)
 }
 
 // Each accepted user gets exactly one contiguous ticket. Capacity checks, ticket
@@ -118,9 +109,9 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`UPDATE lotteries SET state=CASE
-		WHEN ? AND (awaiting=1 OR ((deadline=0 OR deadline>?) AND (target=0 OR entrants<target) AND (comment_target=0 OR comments<comment_target)))
+		WHEN ? AND (card=0 OR awaiting=1 OR ((deadline=0 OR deadline>?) AND (target=0 OR entrants<target) AND (comment_target=0 OR comments<comment_target)))
 		THEN 'cancelled' ELSE 'drawn' END, awaiting=0 WHERE chat=? AND id=? AND state='open'
-		AND (? OR (awaiting=0 AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target))))`,
+		AND (? OR (card>0 AND awaiting=0 AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target))))`,
 		cancel, now, chat, id, cancel, now)
 	if err != nil {
 		return lotteryRecord{}, err
@@ -187,7 +178,7 @@ func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
 }
 
 func (s *lotteryStore) Due(chat, now, after int64) ([]int64, error) {
-	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND state='open' AND awaiting=0
+	return s.ids(`SELECT id FROM lotteries WHERE chat=? AND state='open' AND awaiting=0 AND card>0
 		AND ((deadline>0 AND deadline<=?) OR (target>0 AND entrants>=target) OR (comment_target>0 AND comments>=comment_target))
 		ORDER BY id<=?,id`, chat, now, after)
 }

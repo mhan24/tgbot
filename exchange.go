@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
 	"math/big"
 	"net/http"
 	"regexp"
@@ -62,7 +63,9 @@ func (e *Exchange) usdRates() (rates M, stamp int64, err error) {
 	}
 	stamp = num(payload["timestamp"])
 	if s, ok := payload["timestamp"].(string); ok {
-		stamp, _ = strconv.ParseInt(s, 10, 64)
+		if parsed, err := strconv.ParseInt(s, 10, 64); err == nil {
+			stamp = parsed
+		}
 	}
 	encoded, err := json.Marshal(rates)
 	if err != nil {
@@ -136,8 +139,23 @@ func (e *Exchange) Convert(args []string) (string, error) {
 		if !ok {
 			return nil, fmt.Errorf("暂不支持币种 %s，例如 /rate USD CNY。", html.EscapeString(code))
 		}
-		r, ok := new(big.Rat).SetString(fmt.Sprint(value))
-		if !ok || r.Sign() <= 0 {
+		var decimal string
+		switch v := value.(type) {
+		case json.Number:
+			decimal = v.String()
+		case string:
+			decimal = v
+		}
+		if len(decimal) > 128 {
+			return nil, errRateUnavailable
+		}
+		// Bound the exponent before constructing an exact arbitrary-precision rate.
+		f, parseErr := strconv.ParseFloat(decimal, 64)
+		if parseErr != nil || !(f > 0) || math.IsInf(f, 0) {
+			return nil, errRateUnavailable
+		}
+		r, ok := new(big.Rat).SetString(decimal)
+		if !ok {
 			return nil, errRateUnavailable
 		}
 		return r, nil
@@ -152,11 +170,11 @@ func (e *Exchange) Convert(args []string) (string, error) {
 	}
 	unit := new(big.Rat).Quo(to, from)
 	result := new(big.Rat).Mul(unit, amount)
-	if stamp == 0 {
-		stamp = time.Now().Unix()
+	when := "来源未提供"
+	if stamp > 0 {
+		when = time.Unix(stamp, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04") + "（北京时间，每小时更新）"
 	}
-	when := time.Unix(stamp, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
 	source, target = html.EscapeString(source), html.EscapeString(target)
-	return fmt.Sprintf("%s %s = %s %s\n单位汇率：1 %s = %s %s\n数据时间：%s（北京时间，每小时更新）\n来源：exchangerate.fun",
-		formatRate(amount), source, formatRate(result), target, source, formatRate(unit), target, when), nil
+	return fmt.Sprintf("%s %s = %s %s\n单位汇率：1 %s = %s %s\n数据时间：%s\n来源：exchangerate.fun",
+		raw, source, formatRate(result), target, source, formatRate(unit), target, when), nil
 }

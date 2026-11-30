@@ -40,6 +40,7 @@ func openDB(path string, readonly bool) (*sql.DB, error) {
 	file := url.URL{Scheme: "file", Path: path}
 	query := file.Query()
 	query.Set("_busy_timeout", "5000")
+	query.Set("_foreign_keys", "on")
 	if readonly {
 		query.Set("mode", "ro")
 	} else {
@@ -78,6 +79,21 @@ func readSettings(db *sql.DB) (map[string]string, error) {
 		cfg[k] = v
 	}
 	return cfg, rows.Err()
+}
+
+func configuredChats(cfg map[string]string) (int64, int64, error) {
+	group, err := strconv.ParseInt(cfg["GROUP_ID"], 10, 64)
+	if err != nil || group >= 0 {
+		return 0, 0, errors.New("GROUP_ID 需要填写超级群的负数 ID")
+	}
+	channel, err := strconv.ParseInt(cfg["CHANNEL_ID"], 10, 64)
+	if err != nil || channel >= 0 || group == channel {
+		return 0, 0, errors.New("CHANNEL_ID 需要填写与主群不同的频道负数 ID")
+	}
+	if value := cfg["TELEGRAM_CHANNEL"]; value != "" && channelLink(value) == "" {
+		return 0, 0, errors.New("TELEGRAM_CHANNEL 需要填写频道用户名或 Telegram 邀请链接")
+	}
+	return group, channel, nil
 }
 
 func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) error {
@@ -128,8 +144,8 @@ func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) erro
 			continue
 		}
 		if key == "GROUP_ID" || key == "CHANNEL_ID" {
-			if n, e := strconv.ParseInt(value, 10, 64); e != nil || n == 0 {
-				return fmt.Errorf("%s 需要有效的数字 ID。", key)
+			if n, e := strconv.ParseInt(value, 10, 64); e != nil || n >= 0 {
+				return fmt.Errorf("%s 需要填写负数 ID。", key)
 			}
 		}
 		if value == "-" {
@@ -137,6 +153,11 @@ func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) erro
 		}
 		changes[key] = value
 		current[key] = value
+	}
+	if current["GROUP_ID"] != "" && current["CHANNEL_ID"] != "" {
+		if _, _, err := configuredChats(current); err != nil {
+			return err
+		}
 	}
 	ready := true
 	for key, op := range options {

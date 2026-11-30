@@ -13,6 +13,7 @@ type partnerMock struct {
 	Telegram
 	group, channel int64
 	blockPost      bool
+	signerReadOnly bool
 	botRemoved     bool
 	revoked        bool
 	failSend       int64
@@ -42,7 +43,7 @@ func (a *partnerMock) Call(method string, p M) (any, error) {
 				return M{"status": "administrator", "can_post_messages": !a.blockPost}, nil
 			}
 			if !a.revoked && (chat == a.group && user == 51 || chat == a.channel && user == 52) {
-				return M{"status": "administrator"}, nil
+				return M{"status": "administrator", "can_post_messages": !a.signerReadOnly}, nil
 			}
 			return M{"status": "member"}, nil
 		}
@@ -135,6 +136,12 @@ func TestLotteryPartnerApprovalAndCopies(t *testing.T) {
 		t.Fatal("signed after losing channel posting rights", err)
 	}
 	a.blockPost = false
+	a.signerReadOnly = true
+	approve(52, cToken, "yes")
+	if _, err := f.b.signingRequest(cToken); err != nil {
+		t.Fatal("channel admin without posting rights approved publication", err)
+	}
+	a.signerReadOnly = false
 	approve(52, cToken, "yes")
 	approve(52, cToken, "no") // replay cannot reverse a signature
 	f.tick()
@@ -148,8 +155,8 @@ func TestLotteryPartnerApprovalAndCopies(t *testing.T) {
 	now := time.Now().Unix()
 	approve(51, gToken, "yes")
 	r, err = f.b.lotteries.Get(f.b.group, r.ID)
-	if err != nil || r.Awaiting || r.Deadline < now+600 || r.Deadline > time.Now().Unix()+600 {
-		t.Fatal("timer did not start at final signature", r, err)
+	if err != nil || r.Awaiting || lotteryDue(r, now) || r.Options.DurationSeconds != 600 {
+		t.Fatal("final signature should release the draw for publication", r, err)
 	}
 	a.failSend = a.channel
 	if err = f.b.lotteryTick(); err == nil {

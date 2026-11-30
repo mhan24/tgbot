@@ -46,6 +46,11 @@ func TestConfigurePersistsOnlyCompleteEdits(t *testing.T) {
 	if err := submit([]string{"AI_MODEL", "GROUP_ID"}, "discarded\nnot-an-id\n"); err == nil {
 		t.Fatal("accepted invalid group")
 	}
+	for _, tc := range []struct{ key, value string }{{"GROUP_ID", "27"}, {"CHANNEL_ID", "-010"}, {"TELEGRAM_CHANNEL", "https://t.me/"}} {
+		if err := submit([]string{"AI_MODEL", tc.key}, "discarded\n"+tc.value+"\n"); err == nil {
+			t.Fatal("accepted invalid setting", tc.key)
+		}
+	}
 	if err := submit([]string{"TURNSTILE_SECRET_KEY", "GROUP_ID"}, "discarded\n"); err == nil {
 		t.Fatal("accepted partial input")
 	}
@@ -74,5 +79,26 @@ func TestExistingConfigurationIgnoresEnvironment(t *testing.T) {
 	f := makeVerificationFixture(t)
 	if f.v.b.group != -1001 {
 		t.Fatal("group differs from SQLite configuration")
+	}
+}
+
+func TestForeignKeysEnforcedAcrossConnections(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "db.sqlite3"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(parent_id INTEGER REFERENCES parent(id))"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		conn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(t.Context(), "INSERT INTO child VALUES(1)"); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+			t.Fatalf("orphan insert: %v", err)
+		}
 	}
 }

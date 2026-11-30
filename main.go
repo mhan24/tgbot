@@ -80,7 +80,7 @@ func runCLI(path string, args []string) error {
 	}
 	if mode == "--update-commands" {
 		group, err := strconv.ParseInt(cfg["GROUP_ID"], 10, 64)
-		if err != nil || group == 0 || cfg["TELEGRAM_BOT_TOKEN"] == "" {
+		if err != nil || group >= 0 || cfg["TELEGRAM_BOT_TOKEN"] == "" {
 			return errors.New("同步菜单需要 TELEGRAM_BOT_TOKEN 和有效的 GROUP_ID。")
 		}
 		return updateCommands(NewTelegram(cfg["TELEGRAM_BOT_TOKEN"]), group)

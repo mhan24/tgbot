@@ -43,8 +43,7 @@ func (b *Bot) recordLotteryMessage(msg M) error {
 	user := obj(msg["from"])
 	uid, chat, id, at := num(user["id"]), num(obj(msg["chat"])["id"]), num(msg["message_id"]), num(msg["date"])
 	text := strings.TrimSpace(str(msg["text"]))
-	if chat != b.group || uid <= 0 || uid == b.botID || flag(user["is_bot"]) || msg["sender_chat"] != nil ||
-		msg["forward_origin"] != nil || msg["via_bot"] != nil || flag(msg["is_automatic_forward"]) ||
+	if chat != b.group || uid <= 0 || uid == b.botID || !originalLotteryMessage(msg) ||
 		text == "" || strings.HasPrefix(text, "/") || id <= 0 || at <= 0 {
 		return nil
 	}
@@ -400,9 +399,11 @@ func (b *Bot) lotteryMembershipEvent(event M) error {
 		}
 	}
 	if fresh == 1 && !active(old) && active(newMember) {
+		// The membership transition is the approval receipt even if the bot lost
+		// the API response before it could persist the approval flag.
 		link := str(obj(event["invite_link"])["invite_link"])
 		_, err = tx.Exec(`UPDATE lottery_referrals SET credited=1 WHERE chat=? AND uid=? AND requested=1 AND credited=0
-			AND EXISTS(SELECT 1 FROM verification WHERE uid=? AND state='passed' AND approved=1)
+			AND EXISTS(SELECT 1 FROM verification WHERE uid=? AND kind='request' AND state='passed')
 			AND (?='' OR EXISTS(SELECT 1 FROM lottery_invite_links WHERE lottery=lottery_referrals.lottery AND link=?))
 			AND EXISTS(SELECT 1 FROM lotteries WHERE id=lottery_referrals.lottery AND `+activityOpen+`)`, chat, uid, uid, link, link, time.Now().Unix())
 		if err != nil {

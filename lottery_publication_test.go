@@ -143,3 +143,45 @@ func TestSelectedGroupAndUnownedChannelShareConsent(t *testing.T) {
 		t.Fatal("keyword entry escaped the selected group", got, err)
 	}
 }
+
+func TestPublicationRequiresAuthorizingAdminsRights(t *testing.T) {
+	f := newLotteryChatTest(t)
+	a := &pinTelegram{Telegram: f.api, kind: "group", member: M{"status": "administrator", "can_pin_messages": true}}
+	f.b.api = a
+	o := lotteryOptions{PublishSet: true, PublishChat: f.b.group, Pin: true}
+	role := &publicationMemberOverride{Telegram: a, user: 1, member: M{"status": "administrator"}}
+	f.b.api = role
+	if _, err := f.b.publicationApprovals(o, 1); err == nil {
+		t.Fatal("unprivileged home admin authorized a pin")
+	}
+	role.member["can_pin_messages"] = true
+	if _, err := f.b.publicationApprovals(o, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	const channel = -1000000032100
+	a.kind, a.member = "channel", M{"status": "creator"}
+	o = lotteryOptions{PublishSet: true, PublishChannel: channel, Pin: true}
+	role.member = M{"status": "administrator", "can_post_messages": true}
+	approvals, err := f.b.publicationApprovals(o, 1)
+	if err != nil || approvals[channel] {
+		t.Fatal("channel admin without edit permission auto-approved a pin", approvals, err)
+	}
+	role.member["can_edit_messages"] = true
+	if approvals, err = f.b.publicationApprovals(o, 1); err != nil || !approvals[channel] {
+		t.Fatal(approvals, err)
+	}
+}
+
+type publicationMemberOverride struct {
+	Telegram
+	user   int64
+	member M
+}
+
+func (a *publicationMemberOverride) Call(method string, p M) (any, error) {
+	if method == "getChatMember" && num(p["user_id"]) == a.user {
+		return a.member, nil
+	}
+	return a.Telegram.Call(method, p)
+}

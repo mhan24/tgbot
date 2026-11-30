@@ -30,35 +30,27 @@ type Bot struct {
 	lastLotteryChecked                             int64
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
-	permissions                                    M
-	permissionsAt                                  time.Time
 	maintenanceAt                                  map[string]time.Time
 	jobs                                           chan completionJob
 }
 
-var publicChannelName = regexp.MustCompile("^[A-Za-z0-9_]{5,}$")
+var channelAddress = regexp.MustCompile(`^(?:https://(?:t|telegram)\.me/(?:([A-Za-z0-9_]{1,32})|(?:\+|joinchat/)([A-Za-z0-9_-]+))/?|@?([A-Za-z0-9_]{1,32}))$`)
 
 func channelLink(value string) string {
-	value = strings.TrimSpace(value)
-	switch {
-	case strings.HasPrefix(value, "@"):
-		return "https://t.me/" + value[1:]
-	case publicChannelName.MatchString(value):
-		return "https://t.me/" + value
-	case strings.HasPrefix(value, "https://t.me/"), strings.HasPrefix(value, "https://telegram.me/"):
-		return value
+	match := channelAddress.FindStringSubmatch(strings.TrimSpace(value))
+	if match == nil {
+		return ""
 	}
-	return ""
+	if match[2] != "" {
+		return "https://t.me/+" + match[2]
+	}
+	return "https://t.me/" + match[1] + match[3]
 }
 
 func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
-	group, err := strconv.ParseInt(cfg["GROUP_ID"], 10, 64)
-	if err != nil || group == 0 {
-		return nil, errors.New("GROUP_ID 需要有效的数字 ID")
-	}
-	channel, err := strconv.ParseInt(cfg["CHANNEL_ID"], 10, 64)
-	if err != nil || channel == 0 {
-		return nil, errors.New("CHANNEL_ID 需要有效的数字 ID")
+	group, channel, err := configuredChats(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if err = validateTurnstile(cfg); err != nil {
 		return nil, err
@@ -111,13 +103,15 @@ func (b *Bot) call(method string, p M) (any, error) {
 	if method == "banChatMember" {
 		p["revoke_messages"] = true
 	}
-	result, err := b.api.Call(method, p)
+	return b.api.Call(method, p)
+}
+
+func telegramRetryDelay(err error, minimum time.Duration) time.Duration {
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Code == 429 && method != "getUpdates" {
-		time.Sleep(time.Duration(min(5, max(1, apiErr.RetryAfter))) * time.Second)
-		return b.api.Call(method, p)
+	if errors.As(err, &apiErr) {
+		return max(minimum, time.Duration(apiErr.RetryAfter)*time.Second)
 	}
-	return result, err
+	return minimum
 }
 
 func (b *Bot) send(chat int64, text string, extras ...M) (M, error) {
@@ -154,35 +148,13 @@ func (b *Bot) subscribed(uid int64) (bool, error) {
 	return active(member), err
 }
 
-var sendPermissions = strings.Fields("can_send_messages can_send_audios can_send_documents can_send_photos can_send_videos can_send_video_notes can_send_voice_notes can_send_polls can_send_other_messages can_add_web_page_previews can_react_to_messages")
-var adminPermissions = strings.Fields("can_edit_tag can_change_info can_invite_users can_pin_messages can_manage_topics")
+var chatPermissions = strings.Fields("can_send_messages can_send_audios can_send_documents can_send_photos can_send_videos can_send_video_notes can_send_voice_notes can_send_polls can_send_other_messages can_add_web_page_previews can_react_to_messages can_edit_tag can_change_info can_invite_users can_pin_messages can_manage_topics")
 
-func (b *Bot) restrict(uid, until int64) error {
+// Telegram lifts the individual restriction when every permission is true.
+func (b *Bot) setVerificationPermissions(uid int64, allowed bool) error {
 	perms := M{}
-	for _, keys := range [][]string{sendPermissions, adminPermissions} {
-		for _, key := range keys {
-			perms[key] = false
-		}
-	}
-	_, err := b.call("restrictChatMember", M{"chat_id": b.group, "user_id": uid, "until_date": until, "permissions": perms, "use_independent_chat_permissions": true})
-	return err
-}
-func (b *Bot) restore(uid int64) error {
-	if b.permissionsAt.IsZero() || time.Since(b.permissionsAt) >= 5*time.Minute {
-		result, err := b.call("getChat", M{"chat_id": b.group})
-		if err != nil {
-			return err
-		}
-		b.permissions = obj(obj(result)["permissions"])
-		b.permissionsAt = time.Now()
-	}
-	perms := M{}
-	for _, key := range sendPermissions {
-		v, ok := b.permissions[key]
-		perms[key] = !ok || flag(v)
-	}
-	for _, key := range adminPermissions {
-		perms[key] = flag(b.permissions[key])
+	for _, key := range chatPermissions {
+		perms[key] = allowed
 	}
 	_, err := b.call("restrictChatMember", M{"chat_id": b.group, "user_id": uid, "permissions": perms, "use_independent_chat_permissions": true})
 	return err
@@ -200,6 +172,18 @@ func (b *Bot) identify() (bool, error) {
 	info, err := b.call("getWebhookInfo", M{})
 	if err != nil {
 		return false, err
+	}
+	for _, target := range []struct {
+		id   int64
+		kind string
+	}{{b.group, "supergroup"}, {b.channel, "channel"}} {
+		chat, err := b.call("getChat", M{"chat_id": target.id})
+		if err != nil {
+			return false, err
+		}
+		if obj(chat)["type"] != target.kind || flag(obj(chat)["is_direct_messages"]) {
+			return false, fmt.Errorf("Telegram chat %d must be a %s", target.id, target.kind)
+		}
 	}
 	channel, err := b.member(b.channel, b.botID)
 	if err != nil {
@@ -234,7 +218,13 @@ func (b *Bot) helpText() string {
 	if b.ads.Enabled() {
 		text += "<b>广告检查</b>\n群消息会自动检查，判定为广告的消息会被删除并警告；累计 3 次警告将被移出本群。\n/whitelist — 广告白名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
 	}
-	return text + "<b>AI 问答</b>\n群里 @" + html.EscapeString(b.username) + " 直接提问（可附图或引用图片），需要时可联网搜索。"
+	if b.ai.Enabled() {
+		text += "<b>AI 问答</b>\n群里 @" + html.EscapeString(b.username) + " 直接提问，可附图或引用图片。"
+		if b.ai.SearchEnabled() {
+			text += "需要时可联网搜索。"
+		}
+	}
+	return strings.TrimSpace(text)
 }
 func (b *Bot) commandName(message M) string {
 	parts := strings.Fields(str(message["text"]))
@@ -340,7 +330,6 @@ func (b *Bot) message(msg M, private bool) error {
 			if err = b.ads.Submit(msg); err != nil {
 				return err
 			}
-			b.chatAI.Remember(msg)
 		}
 		if msg["sender_chat"] != nil {
 			return nil
@@ -427,6 +416,7 @@ func (b *Bot) message(msg M, private bool) error {
 			if handled, err := b.lotteryBoostMessage(msg); handled || err != nil {
 				return err
 			}
+			b.chatAI.Remember(msg)
 			if err := b.recordLotteryMessage(msg); err != nil {
 				return err
 			}
@@ -452,6 +442,9 @@ func (b *Bot) dispatch(update M) error {
 	action := "update_abandoned"
 	detail := strconv.FormatInt(id, 10)
 	if errors.As(err, &apiErr) {
+		if apiErr.Code == 429 || apiErr.Code == 401 {
+			return err
+		}
 		detail += fmt.Sprintf(": %d", apiErr.Code)
 	}
 	if apiErr != nil && apiErr.Permanent() {

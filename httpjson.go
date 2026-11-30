@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -20,7 +22,10 @@ func list(v any) []any { a, _ := v.([]any); return a }
 func num(v any) int64 {
 	switch n := v.(type) {
 	case json.Number:
-		i, _ := n.Int64()
+		i, err := n.Int64()
+		if err != nil {
+			return 0
+		}
 		return i
 	case int64:
 		return n
@@ -34,28 +39,39 @@ func num(v any) int64 {
 	return 0
 }
 
-type HTTPStatus struct {
-	Code   int
-	Detail string
-}
+type HTTPStatus struct{ Code int }
 
 func (e *HTTPStatus) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
 
 // Keep JSON numbers as decimals, including Telegram IDs and exchange rates.
 func decodeObject(r io.Reader) (M, error) {
-	dec := json.NewDecoder(r)
+	const maxJSONBytes = 16 << 20
+	body := &io.LimitedReader{R: r, N: maxJSONBytes + 1}
+	dec := json.NewDecoder(body)
 	dec.UseNumber()
 	var m M
 	if err := dec.Decode(&m); err != nil || m == nil {
 		return nil, errors.New("unreadable response")
 	}
-	if _, err := dec.Token(); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF || body.N == 0 {
 		return nil, errors.New("unreadable response")
 	}
 	return m, nil
 }
 
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	origin := via[0].URL
+	if len(via) >= 10 || req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
 func httpJSON(method, url string, body any, headers map[string]string, timeout time.Duration) (M, error) {
+	return httpJSONContext(context.Background(), method, url, body, headers, timeout)
+}
+
+func httpJSONContext(ctx context.Context, method, url string, body any, headers map[string]string, timeout time.Duration) (M, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -64,7 +80,7 @@ func httpJSON(method, url string, body any, headers map[string]string, timeout t
 		}
 		reader = bytes.NewReader(data)
 	}
-	req, err := http.NewRequest(method, url, reader)
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
 		return nil, errors.New("invalid request URL")
 	}
@@ -77,18 +93,17 @@ func httpJSON(method, url string, body any, headers map[string]string, timeout t
 		req.Header.Set(key, value)
 	}
 	client := http.Client{Timeout: timeout}
+	if method == http.MethodPost {
+		// A redirect may otherwise forward API keys and private request bodies.
+		client.CheckRedirect = sameOriginRedirect
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New("request failed")
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(res.Body, 1200))
-		detail := []rune(string(data))
-		if len(detail) > 300 {
-			detail = detail[:300]
-		}
-		return nil, &HTTPStatus{Code: res.StatusCode, Detail: string(detail)}
+		return nil, &HTTPStatus{Code: res.StatusCode}
 	}
 	return decodeObject(res.Body)
 }

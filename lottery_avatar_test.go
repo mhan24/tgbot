@@ -159,3 +159,34 @@ func TestLotteryAvatarResumesAndRespectsFloodWait(t *testing.T) {
 		}
 	}
 }
+
+func TestAvatarScanCompletesPartiallyCheckedDraw(t *testing.T) {
+	f := newLotteryChatTest(t)
+	now := time.Now().Unix()
+	s := f.b.lotteries
+	r, err := s.Create(f.b.group, 1, 88, "礼盒", 2, now, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Card = 90
+	if err := s.SetCard(r.Chat, r.ID, r.Card); err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []int64{30, 20, 10, 40} {
+		if result, err := s.Join(r.Chat, r.ID, uid, "甲", now-1); err != nil || result != "joined" {
+			t.Fatal(result, err)
+		}
+	}
+	if _, err := f.b.db.Exec("INSERT INTO lottery_avatar_checks VALUES(?,?,1)", r.ID, 30); err != nil {
+		t.Fatal(err)
+	}
+	checked := map[int64]int{}
+	f.b.api = avatarTestTelegram{Telegram: f.api, photo: func(uid int64) (any, error) {
+		checked[uid]++
+		return M{"total_count": 0, "photos": [][]M{}}, nil
+	}}
+	ready, err := f.b.checkLotteryAvatars(r, now)
+	if err != nil || !ready || len(checked) != 3 || checked[10] != 1 || checked[20] != 1 || checked[40] != 1 {
+		t.Fatal("skipped earlier tickets or repeated a completed check", checked, err)
+	}
+}
