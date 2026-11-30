@@ -111,20 +111,24 @@ func configuredChats(cfg map[string]string) (int64, int64, error) {
 
 // Verification rows and moderation warnings are local to one managed group.
 // Older databases have a start time and the original GROUP_ID in settings.
-func checkDatabaseGroup(db interface{ QueryRow(string, ...any) *sql.Row }, group int64) error {
+func checkDatabaseOwner(db interface{ QueryRow(string, ...any) *sql.Row }, group, bot int64) error {
 	var hasMeta bool
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')").Scan(&hasMeta); err != nil || !hasMeta {
 		return err
 	}
-	var stored int64
+	var storedGroup, storedBot int64
 	err := db.QueryRow(`SELECT coalesce(
 		(SELECT value FROM meta WHERE key='managed_group'),
-		(SELECT value FROM settings WHERE key='GROUP_ID' AND EXISTS(SELECT 1 FROM meta WHERE key='start_time')),0)`).Scan(&stored)
+		(SELECT value FROM settings WHERE key='GROUP_ID' AND EXISTS(SELECT 1 FROM meta WHERE key='start_time')),0),
+		coalesce((SELECT value FROM meta WHERE key='managed_bot'),0)`).Scan(&storedGroup, &storedBot)
 	if err != nil {
 		return err
 	}
-	if stored != 0 && stored != group {
-		return fmt.Errorf("此数据库属于主群 %d，请为新主群使用独立的数据目录", stored)
+	if storedGroup != 0 && storedGroup != group {
+		return fmt.Errorf("此数据库属于主群 %d，请为新主群使用独立的数据目录", storedGroup)
+	}
+	if bot != 0 && storedBot != 0 && bot != storedBot {
+		return fmt.Errorf("此数据库属于机器人 %d，请为其他机器人使用独立的数据目录", storedBot)
 	}
 	return nil
 }
@@ -201,7 +205,7 @@ func saveSettings(db *sql.DB, changes map[string]string, output io.Writer) error
 		if err != nil {
 			return err
 		}
-		if err := checkDatabaseGroup(tx, group); err != nil {
+		if err := checkDatabaseOwner(tx, group, 0); err != nil {
 			return err
 		}
 	}

@@ -69,20 +69,22 @@ func (c *ChatAI) Remember(message M) {
 	}
 }
 
-func aiImageID(message M) string {
+func aiImageID(message M) (string, bool) {
 	photos := list(message["photo"])
 	for i := len(photos) - 1; i >= 0; i-- {
 		photo := obj(photos[i])
 		if id := str(photo["file_id"]); id != "" && num(photo["file_size"]) <= maxAIImageBytes {
-			return id
+			return id, true
 		}
 	}
 	doc := obj(message["document"])
-	size := num(doc["file_size"])
-	if strings.HasPrefix(str(doc["mime_type"]), "image/") && size > 0 && size <= maxAIImageBytes {
-		return str(doc["file_id"])
+	if strings.HasPrefix(str(doc["mime_type"]), "image/") {
+		if num(doc["file_size"]) <= maxAIImageBytes {
+			return str(doc["file_id"]), true
+		}
+		return "", true
 	}
-	return ""
+	return "", len(photos) > 0
 }
 
 func (c *ChatAI) history(message M) aiHistory {
@@ -96,7 +98,7 @@ func (c *ChatAI) history(message M) aiHistory {
 		if text == "" {
 			text = str(quoted["caption"])
 		}
-		if aiImageID(quoted) != "" {
+		if _, hasImage := aiImageID(quoted); hasImage {
 			text = "（图片） " + text
 		}
 	}
@@ -153,7 +155,8 @@ func (c *ChatAI) MentionQuestion(message M) (string, bool) {
 		match := false
 		switch str(e["type"]) {
 		case "mention":
-			match = strings.EqualFold(text[start:end], "@"+c.b.username)
+			name, ok := strings.CutPrefix(text[start:end], "@")
+			match = ok && c.b.matchesUsername(name)
 		case "text_mention":
 			match = num(obj(e["user"])["id"]) == c.b.botID
 		}
@@ -186,15 +189,7 @@ func (c *ChatAI) MentionQuestion(message M) (string, bool) {
 }
 
 func (c *ChatAI) call(method string, p M) (any, error) {
-	if err := c.b.ai.ctx.Err(); err != nil {
-		return nil, err
-	}
-	if client, ok := c.b.api.(interface {
-		CallContext(context.Context, string, M) (any, error)
-	}); ok {
-		return client.CallContext(c.b.ai.ctx, method, p)
-	}
-	return c.b.call(method, p)
+	return c.b.callContext(c.b.ai.ctx, method, p)
 }
 
 // A flood response explicitly rejects the send. Other transport failures can
@@ -296,9 +291,9 @@ func (c *ChatAI) Reply(message M, question string) error {
 		return err
 	}
 	history := c.history(message)
-	imageID := aiImageID(message)
-	if imageID == "" && obj(message["quote"]) == nil {
-		imageID = aiImageID(obj(message["reply_to_message"]))
+	imageID, hasImage := aiImageID(message)
+	if !hasImage && obj(message["quote"]) == nil {
+		imageID, hasImage = aiImageID(obj(message["reply_to_message"]))
 	}
 	c.workers.Add(1)
 	go func() {
@@ -321,9 +316,9 @@ func (c *ChatAI) Reply(message M, question string) error {
 		var image []byte
 		if imageID != "" {
 			image = c.image(imageID)
-			if len(image) == 0 {
-				history.lines = append(history.lines, "图片下载失败，本次回答看不到图片内容。")
-			}
+		}
+		if hasImage && len(image) == 0 {
+			history.lines = append(history.lines, "图片超过大小限制或下载失败，本次回答看不到图片内容。")
 		}
 		parts, err := c.b.ai.Ask(question, history, image)
 		if c.b.ai.ctx.Err() != nil {

@@ -67,13 +67,14 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
 		return nil, &APIError{method, res.StatusCode, "Unexpected redirect", 5}
 	}
+	headerWait := int(retryAfter(res.Header.Get("Retry-After")) / time.Second)
 	reply, err := decodeObject(res.Body)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if res.StatusCode >= 400 {
-			return nil, &APIError{method, res.StatusCode, "HTTP error", 5}
+			return nil, &APIError{method, res.StatusCode, "HTTP error", max(5, headerWait)}
 		}
 		return nil, &APIError{method, 503, "Invalid API response", 5}
 	}
@@ -89,11 +90,14 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 		if description == "" {
 			description = "Invalid API response"
 		}
-		wait := 5
+		wait := headerWait
 		if v := obj(reply["parameters"])["retry_after"]; v != nil {
 			if seconds, e := strconv.Atoi(fmt.Sprint(v)); e == nil && seconds > 0 && int64(seconds) <= (1<<63-1)/int64(time.Second) {
-				wait = seconds
+				wait = max(wait, seconds)
 			}
+		}
+		if wait <= 0 {
+			wait = 5
 		}
 		return nil, &APIError{method, code, description, wait}
 	}

@@ -56,9 +56,13 @@ func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
 	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND "+lotteryCardChatSQL+"=chat AND card=? AND card>0", chat, card))
 }
 
-func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lotteryRecord, error) {
-	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND state='open' AND card>0 AND awaiting=0 AND (comment_target=0 OR comments<comment_target)
-		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)`, chat, keyword, now))
+// A message ID is only comparable to the published card in its own chat.
+const lotteryLocalCardSQL = `(CASE WHEN ` + lotteryCardChatSQL + `=? THEN card ELSE
+	(SELECT card FROM lottery_partners WHERE lottery=lotteries.id AND chat=? AND decision='yes') END)`
+
+func (s *lotteryStore) ByKeyword(group, chat, message int64, keyword string, now int64) (lotteryRecord, error) {
+	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND `+activityOpen+
+		` AND `+lotteryLocalCardSQL+` BETWEEN 1 AND ?-1`, group, keyword, now, chat, chat, message))
 }
 
 func (s *lotteryStore) delayCards(chat, retryAt int64) error {

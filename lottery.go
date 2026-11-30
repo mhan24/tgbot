@@ -266,15 +266,32 @@ func originalLotteryMessage(msg M) bool {
 }
 
 func (b *Bot) matchLotteryKeyword(msg M) (lotteryRecord, error) {
+	chat, user := obj(msg["chat"]), obj(msg["from"])
+	where, uid, message := num(chat["id"]), num(user["id"]), num(msg["message_id"])
 	keyword, err := lotteryKeyword(str(msg["text"]))
-	if err != nil || !originalLotteryMessage(msg) {
+	if err != nil || !originalLotteryMessage(msg) || where >= 0 || uid <= 0 || uid == b.botID || message <= 0 ||
+		(where != b.group && chat["type"] != "group" && chat["type"] != "supergroup") {
 		return lotteryRecord{}, nil
 	}
-	r, err := b.lotteries.ByKeyword(b.group, keyword, time.Now().Unix())
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (r.PublicationChat() != b.group || num(msg["message_id"]) <= r.Card) {
+	r, err := b.lotteries.ByKeyword(b.group, where, message, keyword, time.Now().Unix())
+	if errors.Is(err, sql.ErrNoRows) {
 		return lotteryRecord{}, nil
 	}
 	return r, err
+}
+
+func (b *Bot) lotteryPlayMessage(msg M, keyword lotteryRecord) (bool, error) {
+	if handled, err := b.lotteryBoostMessage(msg, keyword.ID != 0); handled || err != nil {
+		return handled, err
+	}
+	if keyword.ID == 0 {
+		return false, nil
+	}
+	pending, err := b.verification.Pending(num(obj(msg["from"])["id"]))
+	if err != nil || pending {
+		return true, err
+	}
+	return true, b.lotteryKeywordEntry(keyword, msg)
 }
 
 func (b *Bot) lotteryKeywordEntry(r lotteryRecord, msg M) error {

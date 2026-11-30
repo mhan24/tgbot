@@ -249,7 +249,7 @@ func TestLotteryStoreAddsKeywordToExistingDatabase(t *testing.T) {
 	if err := s.SetCard(-1, draw.ID, 30); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ByKeyword(-1, "", 999); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.ByKeyword(-1, -1, 31, "", 999); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("blank message matched an existing button draw", err)
 	}
 }

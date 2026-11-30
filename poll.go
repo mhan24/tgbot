@@ -152,15 +152,18 @@ func (b *Bot) pollCursor(now int64) (offset, updated int64, err error) {
 // A single outstanding getUpdates call leaves the event loop free to process web
 // completions and retries. Telegram sees the next offset only after SQLite commits.
 func (b *Bot) poll(ctx context.Context) error {
-	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?)", time.Now().Unix(), b.group); err != nil {
+	if b.botID <= 0 {
+		return errors.New("missing Telegram bot identity")
+	}
+	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?),('managed_bot',?)", time.Now().Unix(), b.group, b.botID); err != nil {
 		return err
 	}
-	var started, managed int64
-	if err := b.db.QueryRow("SELECT (SELECT value FROM meta WHERE key='start_time'),(SELECT value FROM meta WHERE key='managed_group')").Scan(&started, &managed); err != nil {
+	if err := checkDatabaseOwner(b.db, b.group, b.botID); err != nil {
 		return err
 	}
-	if managed != b.group {
-		return fmt.Errorf("此数据库属于主群 %d，请为新主群使用独立的数据目录", managed)
+	var started int64
+	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
+		return err
 	}
 	offset, updated, err := b.pollCursor(time.Now().Unix())
 	if err != nil {
@@ -189,15 +192,7 @@ func (b *Bot) poll(ctx context.Context) error {
 			}
 			go func(from int64) {
 				params := M{"offset": from, "timeout": 20, "allowed_updates": []string{"message", "edited_message", "chat_member", "chat_join_request", "callback_query"}}
-				var r any
-				var err error
-				if client, ok := b.api.(interface {
-					CallContext(context.Context, string, M) (any, error)
-				}); ok {
-					r, err = client.CallContext(ctx, "getUpdates", params)
-				} else {
-					r, err = b.api.Call("getUpdates", params)
-				}
+				r, err := b.callContext(ctx, "getUpdates", params)
 				result <- pollResult{r, err}
 			}(offset)
 		case batch := <-result:
@@ -248,6 +243,10 @@ func (b *Bot) run(ctx context.Context) error {
 	if err := b.identify(); err != nil {
 		return err
 	}
+	if err := b.initStores(); err != nil {
+		return err
+	}
+	defer b.ads.Close()
 	handler, err := newTurnstileHandler(b.cfg, b.submitCompletion)
 	if err != nil {
 		return err

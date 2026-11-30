@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -18,28 +19,19 @@ const adUsage = "<b>广告检查管理</b>（群主和管理员可用）\n/white
 const noAdTarget = "请回复要操作的成员的消息，或在命令后写用户 ID（私聊里只能用用户 ID）。"
 
 type adJob struct {
-	id, uid  int64
-	user     M
-	text     string
-	revision uint64
-}
-
-type adResult struct {
-	job   adJob
-	score float64
-	isAd  bool
+	id, uid int64
+	user    M
+	text    string
 }
 
 type AdGuard struct {
 	b         *Bot
 	threshold float64
-	jobs      chan adJob
-	results   chan adResult
+	wake      chan struct{}
 	done      chan struct{}
 	start     sync.Once
 	stop      sync.Once
-	revision  uint64
-	pending   map[int64]uint64
+	workers   sync.WaitGroup
 }
 
 func newAdGuard(b *Bot) (*AdGuard, error) {
@@ -47,21 +39,44 @@ func newAdGuard(b *Bot) (*AdGuard, error) {
 CREATE TABLE IF NOT EXISTS ad_whitelist(uid INTEGER PRIMARY KEY, name TEXT NOT NULL, actor INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ad_warned_messages(chat INTEGER NOT NULL, message INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(chat,message)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ad_warned_messages_at ON ad_warned_messages(at);
-CREATE TABLE IF NOT EXISTS ad_pending_checks(chat INTEGER NOT NULL, message INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, score REAL NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(chat,message)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS ad_pending_checks_due ON ad_pending_checks(chat,retry_at);
+CREATE TABLE IF NOT EXISTS ad_pending_checks(chat INTEGER NOT NULL, message INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, score REAL NOT NULL, retry_at INTEGER NOT NULL, expires INTEGER NOT NULL DEFAULT 0, lease BLOB, PRIMARY KEY(chat,message)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ad_pending_classifications ON ad_pending_checks(chat,retry_at,message) WHERE score<0;
+CREATE INDEX IF NOT EXISTS ad_pending_actions ON ad_pending_checks(chat,retry_at,message) WHERE score>=0;
+DROP INDEX IF EXISTS ad_pending_checks_due;
+CREATE TABLE IF NOT EXISTS ad_notices(id INTEGER PRIMARY KEY,uid INTEGER NOT NULL,warning INTEGER NOT NULL,body TEXT NOT NULL,expires INTEGER NOT NULL DEFAULT (unixepoch()+172800));
+CREATE INDEX IF NOT EXISTS ad_notices_expires ON ad_notices(expires);
+CREATE TRIGGER IF NOT EXISTS ad_clear_warning_notices AFTER DELETE ON ad_warnings
+BEGIN DELETE FROM ad_notices WHERE uid=OLD.uid AND warning=1; END;
 CREATE INDEX IF NOT EXISTS ad_pending_kicks ON ad_warnings(at) WHERE count>=3;`)
 	if err != nil {
+		return nil, err
+	}
+	for _, col := range []struct{ name, definition string }{{"expires", "INTEGER NOT NULL DEFAULT 0"}, {"lease", "BLOB"}} {
+		var exists bool
+		if err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ad_pending_checks') WHERE name=?)", col.name).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			if _, err := b.db.Exec("ALTER TABLE ad_pending_checks ADD COLUMN " + col.name + " " + col.definition); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := b.db.Exec("CREATE INDEX IF NOT EXISTS ad_pending_expiry ON ad_pending_checks(expires) WHERE expires>0"); err != nil {
 		return nil, err
 	}
 	p, err := strconv.ParseFloat(b.cfg["AD_THRESHOLD"], 64)
 	if err != nil || math.IsNaN(p) {
 		p = 0.95
 	}
-	return &AdGuard{b: b, threshold: min(0.99, max(0.5, p)), jobs: make(chan adJob, 50), results: make(chan adResult, 52), done: make(chan struct{}), pending: make(map[int64]uint64)}, nil
+	return &AdGuard{b: b, threshold: min(0.99, max(0.5, p)), wake: make(chan struct{}, 2), done: make(chan struct{})}, nil
 }
 
 func (g *AdGuard) Enabled() bool { return g.b.ai.AdEnabled() }
-func (g *AdGuard) Close()        { g.stop.Do(func() { close(g.done) }) }
+func (g *AdGuard) Close() {
+	g.stop.Do(func() { close(g.done) })
+	g.workers.Wait()
+}
 func (g *AdGuard) Whitelisted(uid int64) (bool, error) {
 	var found bool
 	err := g.b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM ad_whitelist WHERE uid=?)", uid).Scan(&found)
@@ -69,35 +84,43 @@ func (g *AdGuard) Whitelisted(uid int64) (bool, error) {
 }
 
 func (g *AdGuard) Submit(message M) error {
-	if !g.Enabled() || num(obj(message["chat"])["id"]) != g.b.group {
+	if num(obj(message["chat"])["id"]) != g.b.group {
 		return nil
 	}
 	id := num(message["message_id"])
-	delete(g.pending, id) // An edit supersedes any result still in flight, including an edit to empty text.
-	if message["edit_date"] != nil {
-		if err := g.forgetCheck(id); err != nil {
-			return err
-		}
-	}
-	text := adMessageText(message)
+	edited := message["edit_date"] != nil
+	text := clipRunes(adMessageText(message), 2000)
 	user := obj(message["from"])
 	uid := num(user["id"])
-	if text == "" || uid == 0 || uid == g.b.botID || message["sender_chat"] != nil || flag(user["is_bot"]) {
+	if !g.Enabled() || text == "" || uid <= 0 || uid == g.b.botID || message["sender_chat"] != nil || flag(user["is_bot"]) {
+		if edited {
+			return g.forgetCheck(id)
+		}
 		return nil
 	}
-	exempt, err := g.Whitelisted(uid)
-	if err != nil || exempt {
+	sent := num(message["date"])
+	if sent == 0 {
+		sent = time.Now().Unix()
+	}
+	// Telegram only permits deletion within 48 hours of the original message.
+	expires := sent + 48*60*60
+	if expires <= time.Now().Unix() {
+		return g.forgetCheck(id)
+	}
+	result, err := g.b.db.Exec(`INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at,expires)
+		SELECT ?,?,?,?,?, -1,unixepoch(),? WHERE NOT EXISTS(SELECT 1 FROM ad_whitelist WHERE uid=?)
+		AND NOT EXISTS(SELECT 1 FROM ad_warned_messages WHERE chat=? AND message=?)
+		ON CONFLICT(chat,message) DO UPDATE SET text=excluded.text, name=excluded.name, uid=excluded.uid, score=-1,retry_at=excluded.retry_at,expires=excluded.expires,lease=NULL
+		WHERE ? AND (ad_pending_checks.expires=0 OR ad_pending_checks.text!=excluded.text OR ad_pending_checks.uid!=excluded.uid)`,
+		g.b.group, id, uid, str(user["first_name"]), text, expires, uid, g.b.group, id, edited)
+	if err != nil {
 		return err
 	}
-	g.start.Do(func() { go g.run(); go g.run() })
-	g.revision++
-	select {
-	case g.jobs <- adJob{id: id, uid: uid, user: user, text: text, revision: g.revision}:
-		g.pending[id] = g.revision
-	default:
-		log.Printf("Ad check backlog full, skipped uid=%d", uid)
+	changed, err := result.RowsAffected()
+	if err == nil && changed > 0 {
+		g.wakeWorkers()
 	}
-	return nil
+	return err
 }
 
 func adMessageText(message M) string {
@@ -132,48 +155,94 @@ func adMessageText(message M) string {
 	return strings.TrimSpace(strings.Join(append(parts, content), "\n"))
 }
 
+func (g *AdGuard) wakeWorkers() {
+	g.start.Do(func() {
+		for range cap(g.wake) {
+			g.workers.Go(g.run)
+		}
+	})
+	for range cap(g.wake) {
+		select {
+		case g.wake <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
 func (g *AdGuard) run() {
 	for {
 		select {
 		case <-g.done:
 			return
-		case job := <-g.jobs:
-			score, ok := g.b.ai.AdScore(job.text)
+		case <-g.wake:
+		}
+		for {
 			select {
-			case g.results <- adResult{job, score, ok && score >= g.threshold}:
 			case <-g.done:
 				return
+			default:
+			}
+			if err := g.classifyNext(); err != nil {
+				if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, context.Canceled) {
+					log.Printf("Ad classification queue: %v", err)
+				}
+				break
 			}
 		}
 	}
 }
 
-func (g *AdGuard) Drain() error {
-	var first error
-	for {
-		select {
-		case r := <-g.results:
-			if revision, ok := g.pending[r.job.id]; !ok || revision != r.job.revision {
-				continue
-			}
-			delete(g.pending, r.job.id)
-			if !r.isAd {
-				continue
-			}
-			err := g.punish(r.job, r.score)
-			var apiErr *APIError
-			if errors.As(err, &apiErr) {
-				log.Printf("Ad handling failed uid=%d code=%d", r.job.uid, apiErr.Code)
-			} else if err != nil && first == nil {
-				first = err
-			}
-		default:
-			if !g.Enabled() {
-				return first
-			}
-			return errors.Join(first, g.retryCheck(), g.retryKick())
-		}
+func (g *AdGuard) classifyNext() error {
+	var id int64
+	var token []byte
+	var content string
+	// The lease exceeds AdScore's HTTP timeout and expires if this process stops.
+	lease := time.Now().Add(time.Minute).Unix()
+	err := g.b.db.QueryRow(`UPDATE ad_pending_checks SET retry_at=?,lease=randomblob(16) WHERE chat=? AND message=(
+		SELECT message FROM ad_pending_checks WHERE chat=? AND score<0 AND retry_at<=unixepoch() AND expires>unixepoch()
+		AND NOT EXISTS(SELECT 1 FROM meta WHERE key='ad_model_retry' AND cast(value AS INTEGER)>unixepoch())
+		ORDER BY retry_at,message LIMIT 1) RETURNING message,lease,text`, lease, g.b.group, g.b.group).Scan(&id, &token, &content)
+	if err != nil {
+		return err
 	}
+	score, judgeErr := g.b.ai.AdScore(content)
+	if judgeErr != nil {
+		if g.b.ai.ctx.Err() != nil {
+			return g.b.ai.ctx.Err()
+		}
+		delay := httpRetryDelay(judgeErr, time.Minute)
+		log.Printf("Ad classifier deferred for %s", delay)
+		until := time.Now().Add(delay).Unix()
+		_, err = g.b.db.Exec(`INSERT INTO meta(key,value) VALUES('ad_model_retry',?)
+			ON CONFLICT(key) DO UPDATE SET value=max(cast(value AS INTEGER),cast(excluded.value AS INTEGER))`, until)
+		return err
+	}
+	// Editing or replacing a queued message invalidates this worker's claim.
+	const same = " WHERE chat=? AND message=? AND lease=?"
+	if score < g.threshold {
+		_, err = g.b.db.Exec("DELETE FROM ad_pending_checks"+same, g.b.group, id, token)
+	} else {
+		_, err = g.b.db.Exec("UPDATE ad_pending_checks SET score=?,lease=NULL,retry_at=unixepoch()"+same, score, g.b.group, id, token)
+	}
+	return err
+}
+
+func (g *AdGuard) Drain() error {
+	if _, err := g.b.db.Exec("DELETE FROM ad_pending_checks WHERE expires>0 AND expires<=unixepoch(); DELETE FROM ad_notices WHERE expires<=unixepoch()"); err != nil {
+		return err
+	}
+	// Give each independent action its own budget so a slow room cannot hold up web verification.
+	run := func(task func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(g.b.ai.ctx, 3*time.Second)
+		defer cancel()
+		return task(ctx)
+	}
+	if !g.Enabled() {
+		return run(g.sendNotices)
+	}
+	g.wakeWorkers()
+	return errors.Join(run(g.retryCheck), run(g.retryKick), run(g.sendNotices))
 }
 
 func adMemberLink(uid int64, user M) string {
@@ -194,16 +263,16 @@ func (g *AdGuard) deferCheck(job adJob, score float64, cause error) error {
 		log.Printf("Skipping ad warning for message %d: %v", job.id, cause)
 		return g.forgetCheck(job.id)
 	}
-	_, err := g.b.db.Exec(`INSERT OR REPLACE INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at)
-		VALUES(?,?,?,?,?,?,?)`, g.b.group, job.id, job.uid, str(job.user["first_name"]), clipRunes(job.text, 200), score, verificationRetryAt(cause))
+	_, err := g.b.db.Exec(`INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at)
+		VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat,message) DO UPDATE SET retry_at=excluded.retry_at`, g.b.group, job.id, job.uid, str(job.user["first_name"]), clipRunes(job.text, 200), score, verificationRetryAt(cause))
 	return err
 }
 
-func (g *AdGuard) retryCheck() error {
+func (g *AdGuard) retryCheck(ctx context.Context) error {
 	var job adJob
 	var name string
 	var score float64
-	err := g.b.db.QueryRow("SELECT message,uid,name,text,score FROM ad_pending_checks WHERE chat=? AND retry_at<=? ORDER BY retry_at LIMIT 1", g.b.group, time.Now().Unix()).Scan(&job.id, &job.uid, &name, &job.text, &score)
+	err := g.b.db.QueryRow("SELECT message,uid,name,text,score FROM ad_pending_checks WHERE chat=? AND score>=0 AND retry_at<=unixepoch() ORDER BY retry_at,message LIMIT 1", g.b.group).Scan(&job.id, &job.uid, &name, &job.text, &score)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -211,10 +280,10 @@ func (g *AdGuard) retryCheck() error {
 		return err
 	}
 	job.user = M{"first_name": name}
-	return g.punish(job, score)
+	return g.punish(ctx, job, score)
 }
 
-func (g *AdGuard) punish(job adJob, score float64) error {
+func (g *AdGuard) punish(ctx context.Context, job adJob, score float64) error {
 	uid := job.uid
 	exempt, err := g.Whitelisted(uid)
 	if err != nil {
@@ -223,41 +292,33 @@ func (g *AdGuard) punish(job adJob, score float64) error {
 	if exempt {
 		return g.forgetCheck(job.id)
 	}
-	member, err := g.b.member(g.b.group, uid)
+	raw, err := g.b.callContext(ctx, "getChatMember", M{"chat_id": g.b.group, "user_id": uid})
+	member := obj(raw)
 	if err != nil {
 		return g.deferCheck(job, score, err)
 	}
 	if isAdmin(member) {
 		return g.forgetCheck(job.id)
 	}
-	if _, err := g.b.call("deleteMessage", M{"chat_id": g.b.group, "message_id": job.id}); err != nil {
+	if _, err := g.b.callContext(ctx, "deleteMessage", M{"chat_id": g.b.group, "message_id": job.id}); err != nil {
 		return g.deferCheck(job, score, err)
 	}
 	if !active(member) {
 		return g.forgetCheck(job.id)
 	}
-	count, err := g.recordWarning(job)
+	who := adMemberLink(uid, job.user)
+	reason := fmt.Sprintf("🧠 %s 判定值 %.2f（阈值 %.2f）", html.EscapeString(clipRunes(g.b.ai.TypesafeModel, 100)), score, g.threshold)
+	count, err := g.recordWarning(job, score, who, reason)
 	if err != nil {
 		return err
 	}
-	if count == 0 {
-		return nil
-	}
-	if err = g.b.audit(0, uid, "ad_warning", fmt.Sprintf("%d %.2f %s", count, score, clipRunes(job.text, 200))); err != nil {
-		return err
-	}
-	who := adMemberLink(uid, job.user)
-	reason := fmt.Sprintf("🧠 %s 判定值 %.2f（阈值 %.2f）", html.EscapeString(g.b.ai.TypesafeModel), score, g.threshold)
-	if count < 3 {
-		return g.send(g.b.group, fmt.Sprintf("⚠️ %s 的消息被判定为广告，已删除。\n警告 %d/3，累计 3 次将被移出本群。\n%s", who, count, reason))
-	}
 	if count == 3 {
-		return g.kick(uid, count, who, "\n"+reason)
+		return g.kick(ctx, uid, count, who, "\n"+reason)
 	}
-	return nil // The third warning already scheduled removal.
+	return nil
 }
 
-func (g *AdGuard) recordWarning(job adJob) (int, error) {
+func (g *AdGuard) recordWarning(job adJob, score float64, who, reason string) (int, error) {
 	now := time.Now()
 	tx, err := g.b.db.Begin()
 	if err != nil {
@@ -287,10 +348,20 @@ func (g *AdGuard) recordWarning(job adJob) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	detail := fmt.Sprintf("%d %.2f %s", count, score, clipRunes(job.text, 200))
+	if _, err = tx.Exec("INSERT INTO audit(at,actor,target,action,detail) VALUES(unixepoch(),0,?,'ad_warning',?)", job.uid, detail); err != nil {
+		return 0, err
+	}
+	if count < 3 {
+		body := fmt.Sprintf("⚠️ %s 的消息被判定为广告，已删除。\n警告 %d/3，累计 3 次将被移出本群。\n%s", who, count, reason)
+		if _, err = tx.Exec("INSERT INTO ad_notices(uid,warning,body) VALUES(?,1,?)", job.uid, body); err != nil {
+			return 0, err
+		}
+	}
 	return count, tx.Commit()
 }
 
-func (g *AdGuard) retryKick() error {
+func (g *AdGuard) retryKick(ctx context.Context) error {
 	var uid int64
 	var count int
 	err := g.b.db.QueryRow("SELECT uid,count FROM ad_warnings WHERE count>=3 AND at<=? ORDER BY at LIMIT 1", time.Now().Unix()-verifyRetry).Scan(&uid, &count)
@@ -308,7 +379,8 @@ func (g *AdGuard) retryKick() error {
 		_, err = g.b.db.Exec("DELETE FROM ad_warnings WHERE uid=?", uid)
 		return err
 	}
-	member, err := g.b.member(g.b.group, uid)
+	raw, err := g.b.callContext(ctx, "getChatMember", M{"chat_id": g.b.group, "user_id": uid})
+	member := obj(raw)
 	if err != nil {
 		return g.deferKick(uid, err)
 	}
@@ -316,7 +388,7 @@ func (g *AdGuard) retryKick() error {
 		_, err = g.b.db.Exec("DELETE FROM ad_warnings WHERE uid=?", uid)
 		return err
 	}
-	return g.kick(uid, count, adMemberLink(uid, obj(member["user"])), "")
+	return g.kick(ctx, uid, count, adMemberLink(uid, obj(member["user"])), "")
 }
 
 func (g *AdGuard) deferKick(uid int64, cause error) error {
@@ -330,23 +402,50 @@ func (g *AdGuard) deferKick(uid int64, cause error) error {
 	return err
 }
 
-func (g *AdGuard) kick(uid int64, count int, who, reason string) error {
-	if err := g.b.verification.removeMember(uid); err != nil {
+func (g *AdGuard) kick(ctx context.Context, uid int64, count int, who, reason string) error {
+	if _, err := g.b.callContext(ctx, "unbanChatMember", M{"chat_id": g.b.group, "user_id": uid}); err != nil {
 		return g.deferKick(uid, err)
 	}
-	if err := g.b.verification.Forget(uid); err != nil {
+	if err := g.b.verification.forget(ctx, uid); err != nil {
 		return err
 	}
-	if _, err := g.b.db.Exec("DELETE FROM ad_warnings WHERE uid=?", uid); err != nil {
+	tx, err := g.b.db.Begin()
+	if err != nil {
 		return err
 	}
-	if err := g.b.audit(0, uid, "ad_kick", strconv.Itoa(count)); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM ad_warnings WHERE uid=?", uid); err != nil {
 		return err
 	}
-	return g.send(g.b.group, fmt.Sprintf("🚫 %s 已累计 %d 次发布广告，已被移出本群。%s", who, count, reason))
+	if _, err := tx.Exec("INSERT INTO audit(at,actor,target,action,detail) VALUES(unixepoch(),0,?,'ad_kick',?)", uid, strconv.Itoa(count)); err != nil {
+		return err
+	}
+	body := fmt.Sprintf("🚫 %s 已累计 %d 次发布广告，已被移出本群。%s", who, count, reason)
+	if _, err := tx.Exec("INSERT INTO ad_notices(uid,warning,body) VALUES(?,0,?)", uid, body); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func (g *AdGuard) send(chat int64, text string) error { _, err := g.b.send(chat, text); return err }
+func (g *AdGuard) sendNotices(ctx context.Context) error {
+	var id int64
+	var body string
+	err := g.b.db.QueryRow(`SELECT id,body FROM ad_notices WHERE
+			coalesce((SELECT cast(value AS INTEGER) FROM meta WHERE key='ad_notice_retry'),0)<=unixepoch() ORDER BY id LIMIT 1`).Scan(&id, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = g.b.callContext(ctx, "sendMessage", M{"chat_id": g.b.group, "parse_mode": "HTML", "text": body}); err != nil {
+		log.Printf("Ad notice %d deferred: %v", id, err)
+		_, err = g.b.db.Exec("INSERT OR REPLACE INTO meta(key,value) VALUES('ad_notice_retry',?)", verificationRetryAt(err))
+		return err
+	}
+	_, err = g.b.db.Exec("DELETE FROM ad_notices WHERE id=?", id)
+	return err
+}
 
 func (g *AdGuard) Command(message M, name string) error {
 	actor := num(obj(message["from"])["id"])
@@ -454,6 +553,9 @@ func (g *AdGuard) whitelist(actor int64, message M, args []string) error {
 			return err
 		}
 		return g.b.commandReply(message, who+" 已在广告白名单中。")
+	}
+	if _, err := tx.Exec("DELETE FROM ad_pending_checks WHERE chat=? AND uid=?", g.b.group, uid); err != nil {
+		return err
 	}
 	res, err = tx.Exec("DELETE FROM ad_warnings WHERE uid=?", uid)
 	if err != nil {

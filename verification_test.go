@@ -51,7 +51,7 @@ type verifyFixture struct {
 
 func makeVerificationFixture(t *testing.T) *verifyFixture {
 	t.Helper()
-	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "test.sqlite3"))
+	db, err := openDB(filepath.Join(t.TempDir(), "test.sqlite3"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +62,7 @@ func makeVerificationFixture(t *testing.T) *verifyFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(b.ads.Close)
 	b.username = "bot"
 	b.botID = 1234
 	return &verifyFixture{t, db, b.verification, api}
@@ -640,5 +641,33 @@ func TestAdmissionSchemaChecked(t *testing.T) {
 	f.exec("ALTER TABLE verification ADD COLUMN outdated TEXT")
 	if _, err := newVerification(f.v.b); err == nil {
 		t.Fatal("accepted incompatible verification schema")
+	}
+}
+
+func TestDirectVerificationChecksMembershipAtSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		err    error
+		code   int
+	}{
+		{"left", nil, 410}, {"kicked", nil, 410}, {"", &APIError{Code: 400, Description: "Bad Request: user not found"}, 410},
+		{"administrator", nil, 200}, {"", &APIError{Code: 429, RetryAfter: 90}, 503},
+	} {
+		f := makeVerificationFixture(t)
+		r := f.admit(2, "member", "")
+		f.api.groupStatus = tc.status
+		f.api.errors["getChatMember"] = tc.err
+		f.complete(r, tc.code)
+		if len(f.api.requests["restrictChatMember"]) != 1 {
+			t.Fatal("issued a permission grant after membership changed")
+		}
+		row := f.row(2)
+		if tc.code == 503 {
+			if row == nil || row.state != "challenge" {
+				t.Fatal("transient lookup abandoned the challenge")
+			}
+		} else if row != nil {
+			t.Fatal("kept a verification grant for an absent or exempt member")
+		}
 	}
 }

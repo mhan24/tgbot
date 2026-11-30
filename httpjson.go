@@ -49,11 +49,14 @@ func (e *HTTPStatus) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
 
 // Retry-After accepts whole seconds or an HTTP date.
 func retryAfter(header string) time.Duration {
+	if header == "" {
+		return 0
+	}
 	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil {
 		return time.Duration(min(seconds, uint64((1<<63-1)/int64(time.Second)))) * time.Second
 	}
 	if date, err := http.ParseTime(header); err == nil {
-		return max(0, time.Until(date))
+		return max(0, date.Sub(time.Now().Truncate(time.Second)))
 	}
 	return 0
 }

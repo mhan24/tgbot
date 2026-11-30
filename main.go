@@ -82,34 +82,35 @@ func runCLI(path string, args []string) error {
 	if err != nil || group >= 0 {
 		return errors.New("GROUP_ID 需要填写超级群的负数 ID")
 	}
-	if err := checkDatabaseGroup(db, group); err != nil {
+	if err := checkDatabaseOwner(db, group, 0); err != nil {
 		return err
 	}
 	if mode == "--update-commands" {
 		if cfg["TELEGRAM_BOT_TOKEN"] == "" {
 			return errors.New("同步菜单需要 TELEGRAM_BOT_TOKEN 和有效的 GROUP_ID。")
 		}
-		return updateCommands(NewTelegram(cfg["TELEGRAM_BOT_TOKEN"]), group)
+		b := &Bot{db: db, group: group, api: NewTelegram(cfg["TELEGRAM_BOT_TOKEN"])}
+		if err := b.identifyBot(); err != nil {
+			return err
+		}
+		return updateCommands(b.api, group)
 	}
 	if mode == "--check" {
 		if err := checkVerificationSchema(db); err != nil {
 			return err
 		}
-		b, err := configuredBot(db, cfg, nil)
-		if err != nil {
-			return err
-		}
+	}
+	b, err := configuredBot(db, cfg, nil)
+	if err != nil {
+		return err
+	}
+	if mode == "--check" {
 		if err := b.identify(); err != nil {
 			return err
 		}
 		fmt.Printf("ok %s webhook=-\n", b.status())
 		return nil
 	}
-	b, err := newBot(db, cfg, nil)
-	if err != nil {
-		return err
-	}
-	defer b.ads.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return b.run(ctx)

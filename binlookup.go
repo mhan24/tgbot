@@ -44,6 +44,7 @@ func (b *BinLookup) Prune() error {
 
 type binPayload struct {
 	Version   int    `json:"v"`
+	NotFound  bool   `json:"not_found,omitempty"`
 	Scheme    string `json:"scheme"`
 	Brand     string `json:"brand"`
 	Type      string `json:"type"`
@@ -108,7 +109,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	if err == nil {
 		var cached binPayload
 		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.usable() {
-			return cached.format(number), nil
+			return cached.format(number)
 		}
 		if _, err = b.db.Exec("DELETE FROM bin_cache WHERE bin=?", number); err != nil {
 			return "", errBinUnavailable
@@ -120,11 +121,8 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		return "", errBinUnavailable
 	}
 	data, err := httpJSON(http.MethodGet, b.url+number, nil, map[string]string{"Accept-Version": "3"}, 6*time.Second)
-	if err != nil {
-		var status *HTTPStatus
-		if errors.As(err, &status) && status.Code == 404 {
-			return "", fmt.Errorf("BIN %s 未收录，请确认号码后重试。", number)
-		}
+	var status *HTTPStatus
+	if err != nil && !(errors.As(err, &status) && status.Code == http.StatusNotFound) {
 		b.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
 		if status != nil && status.Code == 429 {
 			return "", errors.New("BIN 查询上游限流，请稍后再试。")
@@ -132,6 +130,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		return "", errBinUnavailable
 	}
 	p := normalizeBin(data)
+	p.NotFound = err != nil
 	if !p.usable() {
 		return "", errBinUnavailable
 	}
@@ -143,7 +142,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	if err != nil {
 		return "", errBinUnavailable
 	}
-	return p.format(number), nil
+	return p.format(number)
 }
 
 func binTitle(s string) string {
@@ -158,7 +157,10 @@ func binTitle(s string) string {
 	}, s)
 }
 
-func (p binPayload) format(number string) string {
+func (p binPayload) format(number string) (string, error) {
+	if p.NotFound {
+		return "", fmt.Errorf("BIN %s 未收录，请确认号码后重试。", number)
+	}
 	show := func(s string) string {
 		if s == "" {
 			return "未知"
@@ -207,5 +209,5 @@ func (p binPayload) format(number string) string {
 	if p.BankPhone != "" {
 		lines = append(lines, "发卡行电话："+show(p.BankPhone))
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }

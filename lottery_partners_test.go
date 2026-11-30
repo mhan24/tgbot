@@ -309,3 +309,45 @@ func TestLotteryPartnerDenialExpiryAndKeyword(t *testing.T) {
 		}
 	}
 }
+
+func TestPartnerDecisionReplaysReceiptAfterRestart(t *testing.T) {
+	for _, decision := range []string{"yes", "no"} {
+		t.Run(decision, func(t *testing.T) {
+			f := newLotteryChatTest(t)
+			a := &partnerMock{Telegram: f.api, group: -10070000, edits: map[int64][]M{}}
+			f.b.api = a
+			r := makePartnerLottery(t, f, []int64{a.group}, 150, "")
+			token := f.partnerToken(r.ID, a.group)
+			click := func(uid int64, action string) error {
+				return f.b.partnerCallback(M{"id": "signature", "from": M{"id": uid}, "message": M{"message_id": 11, "chat": M{"id": uid, "type": "private"}}, "data": "sign:" + action + ":" + token})
+			}
+			wait := &APIError{Code: 429, RetryAfter: 30}
+			f.api.errors = map[string]error{"editMessageText": wait}
+			if err := click(51, decision); !errors.Is(err, wait) {
+				t.Fatal("missing receipt delivery error", err)
+			}
+			delete(f.api.errors, "editMessageText")
+			f.start()
+			f.b.api = a
+			a.revoked = true
+			if err := click(52, decision); err != nil || len(a.edits[52]) != 0 {
+				t.Fatal("another user recovered the signer's private receipt", err)
+			}
+			if err := click(51, decision); err != nil {
+				t.Fatal(err)
+			}
+			want := "已同意联合发布"
+			if decision == "no" {
+				want = "已拒绝发布"
+			}
+			edits := a.edits[51]
+			if len(edits) != 2 || num(edits[1]["message_id"]) != 11 || !strings.Contains(str(edits[1]["text"]), want) {
+				t.Fatal("decision receipt not restored", edits)
+			}
+			var rev int
+			if err := f.b.db.QueryRow("SELECT revision FROM lottery_signings WHERE lottery=?", r.ID).Scan(&rev); err != nil || rev != 2 {
+				t.Fatal("reapplied decision", rev, err)
+			}
+		})
+	}
+}

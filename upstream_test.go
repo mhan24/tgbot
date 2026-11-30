@@ -102,8 +102,12 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		case "/secret/getMe":
 			fmt.Fprint(w, `{"ok":true,"result":{"id":12345678901234567}}`)
 		case "/secret/busy":
+			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(429)
 			fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"wait","parameters":{"retry_after":11}}`)
+		case "/secret/proxybusy":
+			w.Header().Set("Retry-After", "120")
+			http.Error(w, "temporarily rate limited", http.StatusTooManyRequests)
 		case "/secret/getUpdates":
 			fmt.Fprint(w, `{"ok":true,"result":{}}`)
 		case "/secret/getChatMember":
@@ -135,7 +139,7 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		code      int
 		wait      int
 		permanent bool
-	}{{"busy", 429, 11, false}, {"broken", 503, 5, false}, {"null", 503, 5, false}, {"getUpdates", 503, 5, false}, {"getChatMember", 503, 5, false}, {"deleteMessage", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
+	}{{"busy", 429, 30, false}, {"proxybusy", 429, 120, false}, {"broken", 503, 5, false}, {"null", 503, 5, false}, {"getUpdates", 503, 5, false}, {"getChatMember", 503, 5, false}, {"deleteMessage", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
 		_, err := api.Call(tc.method, nil)
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != tc.code || apiErr.RetryAfter != tc.wait || apiErr.Permanent() != tc.permanent || strings.Contains(err.Error(), "/secret/") {
@@ -276,7 +280,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 	}{
 		{M{"prepaid": nil}, "未知"}, {M{"prepaid": false}, "×"}, {M{"prepaid": true}, "✓"},
 	} {
-		if output := normalizeBin(tc.data).format("123456"); !strings.Contains(output, "预付卡："+tc.expected) || !strings.Contains(output, "商业卡：未知") {
+		if output, err := normalizeBin(tc.data).format("123456"); err != nil || !strings.Contains(output, "预付卡："+tc.expected) || !strings.Contains(output, "商业卡：未知") {
 			t.Errorf("missing flags in %s", output)
 		}
 	}
@@ -299,7 +303,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 			t.Fatalf("partial BIN response: calls=%d text=%q err=%v", calls, text, err)
 		}
 	}
-	for _, tc := range []struct{ bin, has string }{{"123456", "未收录"}, {"333333", "限流"}, {"444444", "暂时不可用"}} {
+	for _, tc := range []struct{ bin, has string }{{"123456", "未收录"}, {"333333", "限流"}, {"444444", "暂时不可用"}, {"123456", "未收录"}} {
 		_, err := b.Query([]string{tc.bin})
 		if err == nil || !strings.Contains(err.Error(), tc.has) {
 			t.Fatal(tc, err)

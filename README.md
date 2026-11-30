@@ -8,7 +8,16 @@
 
 ## 用 Docker Compose 部署
 
-准备 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本，以及验证页使用的公网 HTTPS 域名。以下命令在项目根目录执行。
+在本地构建镜像，服务器用 Docker Compose 运行镜像。构建机需要 Docker 和 Buildx。服务器需要 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本，以及验证页使用的公网 HTTPS 域名。
+
+在本地项目目录运行以下命令。`bot-host` 是服务器的 SSH 别名示例。这里以 ARM64 服务器为例，x86-64 服务器请把目标平台改为 `linux/amd64`。
+
+```sh
+docker buildx build --platform linux/arm64 --load -t tgbot-bot:latest .
+docker image save tgbot-bot:latest | ssh bot-host docker image load
+```
+
+将仓库中的 `compose.yaml` 放入服务器部署目录。接下来的命令都在该目录执行。
 
 1. **准备 Telegram 和 Turnstile。** 从 BotFather 获取机器人 token，将机器人设为关联频道和目标超级群的管理员，在群内授予删除消息、限制成员和邀请用户的权限。记下两个不同的负数 ID。在 Cloudflare Turnstile 的 Managed 小组件中添加验证页域名，取得 Site Key 和 Secret Key。
 
@@ -16,11 +25,10 @@
 
    ```sh
    sudo install -d -m 0700 -o 10001 -g 10001 ./data
-   docker compose build
    docker compose run --rm bot --configure
    ```
 
-   配置写入 `./data/bot.sqlite3` 的 `settings(key, value)` 表。库里含有机器人 token 和 API 密钥，请仅允许容器用户和主机管理员访问数据目录。重建容器后会继续使用这份数据库。机器人开始收取消息后，数据库便与该主群绑定。部署到另一个主群时，为新群准备独立的数据目录，原群的验证、白名单和警告记录会留在原库。
+   配置写入 `./data/bot.sqlite3` 的 `settings(key, value)` 表。库里含有机器人 token 和 API 密钥，请仅允许容器用户和主机管理员访问数据目录。首次收取消息时，数据库会记录 Telegram 机器人 ID 和主群 ID。轮换同一机器人的 token 后可以继续使用原库。更换机器人或主群时，请使用独立的数据目录。
 
 3. **接入 HTTPS。** 默认情况下，验证页发布在宿主机的 `127.0.0.1:8787`。例如，验证页地址填的是 `https://shop.example.com/tg-verify`，在该域名的宿主机 Caddy 配置中加入以下规则。代理需保留 GET、POST 请求的路径和查询参数。
 
@@ -62,7 +70,7 @@ docker compose restart bot
 
 启用 AI 后，回答模型会收到提问、主动引用的消息，以及当前话题最近的相关发言。联网搜索只使用提问和主动引用的文字。启用广告审核后，TypeSafe 会处理待审核的昵称、可见简介、消息文字和链接。
 
-更新代码后，运行 `docker compose up -d --build`。如果已有数据库的 `verification` 表还含有 `question`、`answer`、`options`、`attempts` 四列，须先停机，在 SQLite 中删除这四列。其余列保存验证进度和重试状态。
+更新时在本地重新构建并传送镜像，按需同步新版 `compose.yaml`，然后在服务器运行 `docker compose run --rm bot --check` 和 `docker compose up -d --wait`。如果已有数据库的 `verification` 表还含有 `question`、`answer`、`options`、`attempts` 四列，须先停机，在 SQLite 中删除这四列。其余列保存验证进度和重试状态。
 
 ## 群内使用
 
@@ -78,6 +86,8 @@ docker compose restart bot
 在群话题内发送查询命令，机器人会把结果发回同一话题。填写抽奖草稿时，发给其他机器人的命令不会被当作奖品或报名口令。
 
 入群时，机器人的固定规则会检查可见简介中的 `t.me/sooo?start=a_数字` 推广链接。命中后会拒绝入群申请，或移出已进群的新成员。配置 `TYPESAFE_API_KEY` 后，还会检查昵称、简介和群消息中的广告。群消息被判为广告后会被删除，发送者累计三次警告后会被移出群。
+
+启用广告审核时，待审消息暂存在 SQLite，机器人重启后会继续处理。新消息的待审内容最多保留到消息发出后 48 小时。消息被编辑后按最新内容审核。警告和移出通知遇到限流时会排队补发。
 
 ## 群抽奖
 
