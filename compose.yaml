@@ -1,6 +1,7 @@
 services:
   bot:
-    build: .
+    image: tgbot-bot:latest
+    pull_policy: never
     restart: unless-stopped
     stop_grace_period: 2m
     init: true

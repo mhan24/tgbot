@@ -125,10 +125,24 @@ func TestAIUnsafeVerdictsNeverModerate(t *testing.T) {
 			if _, ok := a.ProfileAdScore("名字", "简介"); ok {
 				t.Fatal("accepted invalid profile verdict")
 			}
-			if _, ok := a.AdScore("hello"); ok {
+			if _, err := a.AdScore("hello"); err == nil {
 				t.Fatal("accepted invalid message verdict")
 			}
 		})
+	}
+}
+
+func TestAdScorePreservesRetryAfter(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		http.Error(w, "temporarily unavailable", http.StatusTooManyRequests)
+	}))
+	defer s.Close()
+	a := newAI(map[string]string{"TYPESAFE_API_KEY": "x"})
+	a.judgeURL = s.URL
+	_, err := a.AdScore("hello")
+	if got := httpRetryDelay(err, time.Second); got != 2*time.Minute {
+		t.Fatalf("retry delay = %s, want 2m", got)
 	}
 }
 
@@ -190,13 +204,16 @@ func TestChatAIHandlesUTF16AndConversation(t *testing.T) {
 			t.Errorf("missing %s in %q", s, got)
 		}
 	}
-	if id := aiImageID(obj(msg["reply_to_message"])); id != "large" {
+	if id, ok := aiImageID(obj(msg["reply_to_message"])); id != "large" || !ok {
 		t.Errorf("file=%s", id)
 	}
-	if id := aiImageID(M{"document": M{"file_size": maxAIImageBytes + 1, "mime_type": "image/jpeg", "file_id": "oversize"}}); id != "" {
+	if id, ok := aiImageID(M{"document": M{"file_size": maxAIImageBytes + 1, "mime_type": "image/jpeg", "file_id": "oversize"}}); id != "" || !ok {
 		t.Error("oversize document")
 	}
-	if id := aiImageID(M{"photo": []any{M{"file_id": "small"}, M{"file_id": "oversize", "file_size": maxAIImageBytes + 1}}}); id != "small" {
+	if id, ok := aiImageID(M{"document": M{"mime_type": "image/png", "file_id": "unknown_size"}}); id != "unknown_size" || !ok {
+		t.Error("image document with optional file_size omitted was lost")
+	}
+	if id, _ := aiImageID(M{"photo": []any{M{"file_id": "small"}, M{"file_id": "oversize", "file_size": maxAIImageBytes + 1}}}); id != "small" {
 		t.Error("did not use smaller photo")
 	}
 }
@@ -321,9 +338,9 @@ func TestChatAIRepliesToOrdinaryThread(t *testing.T) {
 	defer model.Close()
 	api := &verificationTelegram{requests: map[string][]M{}}
 	cfg := map[string]string{"AI_API_BASE": model.URL, "AI_API_KEY": "fixture", "AI_THINKING_STICKER": "sticker"}
-	c := newChatAI(&Bot{ai: newAI(cfg), api: api, cfg: cfg, username: "Bot"})
+	c := newChatAI(&Bot{ai: newAI(cfg), api: api, cfg: cfg, username: "PrimaryBot", aliases: []string{"Bottestbot"}})
 	msg := M{"chat": M{"id": -1}, "message_id": 11, "message_thread_id": 10, "from": M{"id": 7},
-		"text": "@Bot " + question, "entities": []any{M{"type": "mention", "offset": 0, "length": 4}}}
+		"text": "@BOTTESTBOT " + question, "entities": []any{M{"type": "mention", "offset": 0, "length": 11}}}
 	q, mentioned := c.MentionQuestion(msg)
 	if !mentioned {
 		t.Fatal("unrecognized bot mention")
@@ -337,5 +354,30 @@ func TestChatAIRepliesToOrdinaryThread(t *testing.T) {
 		if len(calls) != 1 || calls[0]["message_thread_id"] != nil || num(obj(calls[0]["reply_parameters"])["message_id"]) != 11 {
 			t.Fatalf("%s: %v", method, calls)
 		}
+	}
+}
+
+func TestChatAIOversizeAttachmentDoesNotSubstituteQuotedImage(t *testing.T) {
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := decodeObject(r.Body)
+		messages := list(p["messages"])
+		if err != nil || len(messages) < 2 || obj(messages[len(messages)-1])["content"] != "这张图？" ||
+			!strings.Contains(str(obj(messages[len(messages)-2])["content"]), "看不到图片") {
+			t.Error("model did not receive the missing-image context", err)
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"看不到图片"}}]}`)
+	}))
+	defer model.Close()
+	api := &verificationTelegram{requests: map[string][]M{}}
+	c := newChatAI(&Bot{ai: newAI(map[string]string{"AI_API_BASE": model.URL, "AI_API_KEY": "fixture"}), api: api})
+	msg := M{"chat": M{"id": -1}, "message_id": 12, "from": M{"id": 7},
+		"document":         M{"file_id": "current", "mime_type": "image/png", "file_size": maxAIImageBytes + 1},
+		"reply_to_message": M{"photo": []any{M{"file_id": "other"}}}}
+	if err := c.Reply(msg, "这张图？"); err != nil {
+		t.Fatal(err)
+	}
+	c.workers.Wait()
+	if len(api.requests["getFile"]) != 0 || len(api.requests["sendMessage"]) != 1 {
+		t.Fatal("queried a different image or failed to answer")
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,14 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
+	b, err := configuredBot(db, cfg, api)
+	if err != nil {
+		return nil, err
+	}
+	return b, b.initStores()
+}
 
 func TestUpdateRoutingAndCheckpoint(t *testing.T) {
 	fixture := makeVerificationFixture(t)
@@ -88,6 +97,7 @@ func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.botID = f.v.b.botID
 	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(M{"success": true, "hostname": "verify.example", "action": "group_join", "cdata": record.nonce})
 	}))
@@ -224,7 +234,7 @@ type identityTelegram struct {
 func (a *identityTelegram) Call(method string, p M) (any, error) {
 	switch method {
 	case "getMe":
-		return M{"id": 1234, "username": "testbot"}, nil
+		return M{"id": 1234, "username": "testbot", "active_usernames": []any{"testbot", "shop_bot"}}, nil
 	case "getWebhookInfo":
 		return a.webhook, nil
 	case "getChat":
@@ -236,6 +246,42 @@ func (a *identityTelegram) Call(method string, p M) (any, error) {
 		return M{"status": "creator"}, nil
 	}
 	return a.verificationTelegram.Call(method, p)
+}
+
+func TestDatabaseBoundToTelegramIdentity(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	b.api = &identityTelegram{f.api, "supergroup", "channel", M{"url": ""}}
+	if err := b.identifyBot(); err != nil {
+		t.Fatal(err)
+	}
+	if name, elsewhere := b.commandName(M{"text": "/help@Shop_Bot"}); elsewhere || name != "/help" {
+		t.Fatal("ignored a command addressed to an active username")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := b.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var owner int64
+	if err := f.db.QueryRow("SELECT value FROM meta WHERE key='managed_bot'").Scan(&owner); err != nil || owner != 1234 {
+		t.Fatal("poll did not bind the database to the authenticated bot", owner, err)
+	}
+	f.exec("UPDATE meta SET value=9876 WHERE key='managed_bot'")
+	if err := b.identifyBot(); err == nil || !strings.Contains(err.Error(), "9876") {
+		t.Fatal("accepted a different bot for an existing database", err)
+	}
+	if err := b.poll(ctx); err == nil {
+		t.Fatal("wrong bot could consume the original bot's updates")
+	}
+	f.exec("INSERT INTO lottery_card_limits(chat,retry_at) VALUES(-77,1)")
+	if err := b.run(ctx); err == nil {
+		t.Fatal("wrong bot started")
+	}
+	var preserved bool
+	if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=-77)").Scan(&preserved); err != nil || !preserved {
+		t.Fatal("wrong bot changed stored data during startup", err)
+	}
 }
 
 func TestIdentifyChecksChatTypesBeforePolling(t *testing.T) {
@@ -398,7 +444,10 @@ type slowBatchTelegram struct {
 	onSend  func()
 }
 
-func (a *slowBatchTelegram) CallContext(ctx context.Context, _ string, p M) (any, error) {
+func (a *slowBatchTelegram) CallContext(ctx context.Context, method string, p M) (any, error) {
+	if method != "getUpdates" {
+		return a.Call(method, p)
+	}
 	if num(p["offset"]) == 0 {
 		return a.updates, nil
 	}

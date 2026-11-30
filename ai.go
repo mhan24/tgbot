@@ -118,26 +118,26 @@ func clipRunes(text string, limit int) string {
 	return text
 }
 
-func (a *AI) judgment(name, state, question string, criteria M, timeout time.Duration) (float64, bool) {
+func (a *AI) judgment(name, state, question string, criteria M, timeout time.Duration) (float64, error) {
 	body := M{"model": a.TypesafeModel, "state": state, "questions": M{name: M{
 		"type": "noul", "instructions": question, "criteria": criteria,
 	}}}
 	data, err := a.post(a.judgeURL, body, "Authorization", "Bearer "+a.typesafeKey, timeout)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	value := obj(obj(data["answers"])[name])["noul"]
 	prob, err := strconv.ParseFloat(fmt.Sprint(value), 64)
 	if err != nil || math.IsNaN(prob) || prob < 0 || prob > 1 {
-		return 0, false
+		return 0, errors.New("invalid classification response")
 	}
-	return prob, true
+	return prob, nil
 }
 
-func (a *AI) AdScore(text string) (float64, bool) {
+func (a *AI) AdScore(text string) (float64, error) {
 	text = clipRunes(strings.TrimSpace(text), 2000)
 	if !a.AdEnabled() || text == "" {
-		return 0, false
+		return 0, errors.New("ad classification requires a configured model and message text")
 	}
 	return a.judgment("is_ad", text, adQuestion, adCriteria, min(a.timeout, 20*time.Second))
 }
@@ -147,7 +147,8 @@ func (a *AI) ProfileAdScore(name, bio string) (float64, bool) {
 		return 0, false
 	}
 	profile, _ := json.Marshal(M{"昵称": name, "个人简介": bio})
-	return a.judgment("is_ad_profile", string(profile), profileQuestion, profileCriteria, 5*time.Second)
+	score, err := a.judgment("is_ad_profile", string(profile), profileQuestion, profileCriteria, 5*time.Second)
+	return score, err == nil
 }
 
 func (a *AI) search(query string, deadline time.Time) ([]M, bool) {
@@ -176,10 +177,10 @@ func (a *AI) searchMessages(probe string, deadline time.Time) (messages []M, jud
 	if a.typesafeKey == "" {
 		judge = "🧠 未配置判定模型，默认联网"
 	} else {
-		score, ok := a.judgment("needs_web_search", probe, searchQuestion, searchCriteria, min(a.timeout, 20*time.Second, time.Until(deadline)))
+		score, err := a.judgment("needs_web_search", probe, searchQuestion, searchCriteria, min(a.timeout, 20*time.Second, time.Until(deadline)))
 		model := clipRunes(a.TypesafeModel, 100)
 		switch {
-		case !ok:
+		case err != nil:
 			judge = fmt.Sprintf("🧠 %s 判定失败，默认联网", model)
 		case score < 0.5:
 			return nil, fmt.Sprintf("🧠 %s 不需要联网 %.2f", model, score), "未联网"

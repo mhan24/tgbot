@@ -198,7 +198,18 @@ func (b *Bot) partnerCallback(q M) error {
 	}
 	p, err := b.signingRequest(data[2])
 	if errors.Is(err, sql.ErrNoRows) {
-		return b.lotteryReceipt(q, stalePartnerRequest)
+		// The decision may have committed before Telegram acknowledged the private card edit.
+		var id int64
+		var decision string
+		err = b.db.QueryRow(`SELECT p.lottery,p.decision FROM lottery_partners p JOIN lotteries l ON l.id=p.lottery
+			WHERE p.token=? AND p.signer=? AND l.chat=? AND p.decision IN ('yes','no')`, data[2], uid, b.group).Scan(&id, &decision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return b.lotteryReceipt(q, stalePartnerRequest)
+		}
+		if err != nil {
+			return err
+		}
+		return b.partnerDecisionReceipt(q, id, decision)
 	}
 	if err != nil {
 		return err
@@ -236,12 +247,17 @@ func (b *Bot) partnerCallback(q M) error {
 	if err != nil {
 		return err
 	}
+	return b.partnerDecisionReceipt(q, p.lottery, data[1])
+}
+
+func (b *Bot) partnerDecisionReceipt(q M, lottery int64, decision string) error {
 	text := "已同意联合发布"
-	if data[1] == "no" {
+	if decision == "no" {
 		text = "已拒绝发布，本场抽奖已取消"
 	}
 	b.lotteryReceipt(q, text)
-	return b.closeDraftPrompt(lotteryDraft{Chat: uid, Prompt: num(msg["message_id"])}, fmt.Sprintf("抽奖 #%d：%s。", p.lottery, text))
+	msg := obj(q["message"])
+	return b.closeDraftPrompt(lotteryDraft{Chat: num(obj(msg["chat"])["id"]), Prompt: num(msg["message_id"])}, fmt.Sprintf("抽奖 #%d：%s。", lottery, text))
 }
 
 func (s *lotteryStore) signPartner(group int64, p partnerRequest, token string, uid int64, decision string, now int64) error {
@@ -281,37 +297,6 @@ func (s *lotteryStore) PartnerCard(group, id, chat, card int64) (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM lottery_partners p JOIN lotteries l ON l.id=p.lottery
 		WHERE l.chat=? AND l.awaiting=0 AND l.card>0 AND p.lottery=? AND p.chat=? AND p.card=? AND p.card>0 AND p.decision='yes')`, group, id, chat, card).Scan(&ok)
 	return ok, err
-}
-
-func (b *Bot) partnerKeywordMessage(msg M) (bool, error) {
-	chat, user := obj(msg["chat"]), obj(msg["from"])
-	id, uid := num(chat["id"]), num(user["id"])
-	if id >= 0 || id == b.group || uid <= 0 || uid == b.botID || !originalLotteryMessage(msg) ||
-		(chat["type"] != "supergroup" && chat["type"] != "group") {
-		return false, nil
-	}
-	keyword, err := lotteryKeyword(str(msg["text"]))
-	if err != nil {
-		return false, nil
-	}
-	r, err := b.lotteries.ByKeyword(b.group, keyword, time.Now().Unix())
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var eligible bool
-	err = b.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM lottery_partners WHERE lottery=? AND chat=? AND decision='yes' AND card>0 AND card<?)`,
-		r.ID, id, num(msg["message_id"])).Scan(&eligible)
-	if err != nil || !eligible {
-		return false, err
-	}
-	pending, err := b.verification.Pending(uid)
-	if err != nil || pending {
-		return true, err
-	}
-	return true, b.lotteryKeywordEntry(r, msg)
 }
 
 type partnerDelivery struct {

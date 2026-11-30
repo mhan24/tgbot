@@ -123,13 +123,9 @@ func TestLotteryKeywordModeration(t *testing.T) {
 		"message_id": id, "chat": M{"id": f.b.group, "type": "supergroup"}, "from": M{"id": 12}, "text": keyword,
 		"entities": []any{M{"type": "text_link", "offset": 0, "length": 4, "url": "https://example.com/"}},
 	}})
-	select {
-	case job := <-f.b.ads.jobs:
-		if job.id != id {
-			t.Fatalf("wrong message submitted for moderation: %d", job.id)
-		}
-	default:
-		t.Fatal("keyword with hidden link bypassed moderation")
+	var queued bool
+	if err := f.b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM ad_pending_checks WHERE chat=? AND message=? AND score<0)", f.b.group, id).Scan(&queued); err != nil || !queued {
+		t.Fatal("keyword with hidden link bypassed moderation", err)
 	}
 	f.command(13, f.b.group, "今天读完了这本书。")
 	if history := f.b.chatAI.recent; len(history) != 1 || history[0].id == id {

@@ -191,22 +191,22 @@ func TestLotteryKeywordReservation(t *testing.T) {
 	if remaining, err := s.Draft(d.Chat, d.Owner); !reflect.DeepEqual(remaining, d) || err != nil {
 		t.Fatal("conflict did not leave the preview editable", remaining, err)
 	}
-	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.ByKeyword(group, group, 19, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("unpublished draw accepted keyword", err)
 	}
 	r := draws[first]
 	if err := s.SetCard(group, r.ID, 18); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.ByKeyword(group, keyword, now.Unix()); err != nil || got.ID != r.ID {
+	if got, err := s.ByKeyword(group, group, 19, keyword, now.Unix()); err != nil || got.ID != r.ID {
 		t.Fatal("published keyword not found", got, err)
 	}
 	for _, mismatch := range []string{"领取 vip", "领取", ""} {
-		if _, err := s.ByKeyword(group, mismatch, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+		if _, err := s.ByKeyword(group, group, 19, mismatch, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatal("inexact or empty keyword matched", err)
 		}
 	}
-	if _, err := s.ByKeyword(group-1, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.ByKeyword(group-1, group-1, 19, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("keyword matched another group", err)
 	}
 	if _, err := s.ConfirmDraft(group-1, makeDraft(53), now, nil); err != nil {
@@ -217,7 +217,7 @@ func TestLotteryKeywordReservation(t *testing.T) {
 			t.Fatal(status, err)
 		}
 	}
-	if _, err := s.ByKeyword(group, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.ByKeyword(group, group, 19, keyword, now.Unix()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("full draw still matched its keyword", err)
 	}
 	markTestEntrantsWithPhotos(t, s, r.ID)

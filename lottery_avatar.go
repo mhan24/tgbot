@@ -29,15 +29,7 @@ const lotteryAvatarBatch = 16
 func (b *Bot) lotteryUserHasAvatar(ctx context.Context, uid int64) (bool, error) {
 	const method = "getUserProfilePhotos"
 	params := M{"user_id": uid, "limit": 1}
-	var result any
-	var err error
-	if api, ok := b.api.(interface {
-		CallContext(context.Context, string, M) (any, error)
-	}); ok {
-		result, err = api.CallContext(ctx, method, params)
-	} else {
-		result, err = b.api.Call(method, params)
-	}
+	result, err := b.callContext(ctx, method, params)
 	if err != nil {
 		var api *APIError
 		if errors.As(err, &api) {

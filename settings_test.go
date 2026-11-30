@@ -150,7 +150,7 @@ func TestGroupChangeProtectsAnInitializedDatabase(t *testing.T) {
 	if _, err := db.Exec("UPDATE settings SET value='-14' WHERE key='GROUP_ID'"); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkDatabaseGroup(db, -14); err == nil {
+	if err := checkDatabaseOwner(db, -14, 0); err == nil {
 		t.Fatal("direct settings edit overrode group binding")
 	}
 }

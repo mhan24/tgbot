@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -275,7 +276,9 @@ func (v *Verification) Exempt(uid int64) error {
 	return nil
 }
 
-func (v *Verification) Forget(uid int64) error {
+func (v *Verification) Forget(uid int64) error { return v.forget(context.Background(), uid) }
+
+func (v *Verification) forget(ctx context.Context, uid int64) error {
 	row, err := v.row(uid)
 	if err != nil || row == nil {
 		return err
@@ -284,7 +287,7 @@ func (v *Verification) Forget(uid int64) error {
 		// Keep the recent proof, but retire permission work belonging to the old membership.
 		return v.update("UPDATE verification SET kind='departed',nonce='',card=0,approved=0,restored=0,retry_at=0 WHERE uid=?", uid)
 	}
-	v.editCard(row, concludedText["cancelled"])
+	v.editCardContext(ctx, row, concludedText["cancelled"])
 	return v.update("DELETE FROM verification WHERE uid=?", uid)
 }
 
@@ -341,6 +344,17 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 	}
 	if r.state != "challenge" {
 		return 410, expiredChallenge, nil
+	}
+	if r.kind == "member" {
+		member, err := v.b.member(v.b.group, uid)
+		switch {
+		case telegramMemberMissing(err) || (err == nil && !active(member)):
+			return 410, expiredChallenge, v.Forget(uid)
+		case err != nil:
+			return 503, "暂时无法确认群成员身份，请稍后重试。", nil
+		case isAdmin(member):
+			return 200, "你已是群管理员，无需入群验证。", v.Exempt(uid)
+		}
 	}
 	member, err := v.b.subscribed(uid)
 	if err != nil {
@@ -780,10 +794,13 @@ func (v *Verification) keyboard(r *verificationRow, private bool) M {
 	return M{"inline_keyboard": append(rows, []M{button})}
 }
 func (v *Verification) editCard(r *verificationRow, text string) {
+	v.editCardContext(context.Background(), r, text)
+}
+func (v *Verification) editCardContext(ctx context.Context, r *verificationRow, text string) {
 	if r == nil || r.card == 0 {
 		return
 	}
-	_, err := v.b.call("editMessageText", M{"chat_id": r.chat, "message_id": r.card, "text": text, "reply_markup": M{"inline_keyboard": [][]M{}}})
+	_, err := v.b.callContext(ctx, "editMessageText", M{"chat_id": r.chat, "message_id": r.card, "text": text, "reply_markup": M{"inline_keyboard": [][]M{}}})
 	if err != nil {
 		log.Printf("could not edit verification card uid=%d: %v", r.uid, err)
 	}

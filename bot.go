@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ type Bot struct {
 	api                                            Telegram
 	group, channel, botID                          int64
 	username, groupLabel, channelURL, turnstileURL string
+	aliases                                        []string
 	verifySeconds                                  int
 	verification                                   *Verification
 	ai                                             *AI
@@ -77,40 +79,49 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 	return b, nil
 }
 
-func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
-	b, err := configuredBot(db, cfg, api)
-	if err != nil {
-		return nil, err
-	}
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
+func (b *Bot) initStores() error {
+	db := b.db
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at INTEGER,actor INTEGER,target INTEGER,action TEXT,detail TEXT);
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);`)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if b.verification, err = newVerification(b); err != nil {
-		return nil, err
+		return err
 	}
 	if b.exchange, err = NewExchange(db); err != nil {
-		return nil, err
+		return err
 	}
 	if b.bin, err = NewBinLookup(db); err != nil {
-		return nil, err
+		return err
 	}
 	if b.lotteries, err = newLotteryStore(db); err != nil {
-		return nil, err
+		return err
 	}
 	b.chatAI = newChatAI(b)
 	if b.ads, err = newAdGuard(b); err != nil {
-		return nil, err
+		return err
 	}
-	return b, nil
+	return nil
 }
 
 func (b *Bot) call(method string, p M) (any, error) {
+	return b.callContext(context.Background(), method, p)
+}
+
+func (b *Bot) callContext(ctx context.Context, method string, p M) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if method == "banChatMember" {
 		p["revoke_messages"] = true
+	}
+	if client, ok := b.api.(interface {
+		CallContext(context.Context, string, M) (any, error)
+	}); ok {
+		return client.CallContext(ctx, method, p)
 	}
 	return b.api.Call(method, p)
 }
@@ -181,14 +192,27 @@ func (b *Bot) setVerificationPermissions(uid int64, allowed bool) error {
 	return err
 }
 
-func (b *Bot) identify() error {
+func (b *Bot) identifyBot() error {
 	me, err := b.call("getMe", M{})
 	if err != nil {
 		return err
 	}
 	b.username, b.botID = str(obj(me)["username"]), num(obj(me)["id"])
-	if b.username == "" || b.botID == 0 {
+	if b.username == "" || b.botID <= 0 {
 		return errors.New("Telegram returned an invalid bot identity")
+	}
+	b.aliases = nil
+	for _, v := range list(obj(me)["active_usernames"]) {
+		if name := str(v); name != "" {
+			b.aliases = append(b.aliases, name)
+		}
+	}
+	return checkDatabaseOwner(b.db, b.group, b.botID)
+}
+
+func (b *Bot) identify() error {
+	if err := b.identifyBot(); err != nil {
+		return err
 	}
 	info, err := b.call("getWebhookInfo", M{})
 	if err != nil {
@@ -254,13 +278,28 @@ func (b *Bot) helpText() string {
 	}
 	return strings.TrimSpace(text)
 }
+func (b *Bot) matchesUsername(name string) bool {
+	if name == "" {
+		return false
+	}
+	if strings.EqualFold(name, b.username) {
+		return true
+	}
+	for _, alias := range b.aliases {
+		if strings.EqualFold(name, alias) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Bot) commandName(message M) (name string, addressedElsewhere bool) {
 	parts := strings.Fields(str(message["text"]))
 	if len(parts) == 0 || !strings.HasPrefix(parts[0], "/") {
 		return "", false
 	}
 	name, to, hasBot := strings.Cut(parts[0], "@")
-	return strings.ToLower(name), hasBot && !strings.EqualFold(to, b.username)
+	return strings.ToLower(name), hasBot && !b.matchesUsername(to)
 }
 
 func (b *Bot) handle(update M) error {
@@ -330,10 +369,11 @@ func (b *Bot) handle(update M) error {
 		if msg == nil {
 			return nil
 		}
-		if handled, err := b.partnerKeywordMessage(msg); handled || err != nil {
+		keyword, err := b.matchLotteryKeyword(msg)
+		if err != nil {
 			return err
 		}
-		_, err := b.lotteryBoostMessage(msg)
+		_, err = b.lotteryPlayMessage(msg, keyword)
 		return err
 	}
 	return b.message(msg, false)
@@ -440,10 +480,7 @@ func (b *Bot) message(msg M, private bool) error {
 			return err
 		}
 		if !private {
-			if keywordDraw.ID != 0 {
-				return b.lotteryKeywordEntry(keywordDraw, msg)
-			}
-			if handled, err := b.lotteryBoostMessage(msg); handled || err != nil {
+			if handled, err := b.lotteryPlayMessage(msg, keywordDraw); handled || err != nil {
 				return err
 			}
 			b.chatAI.Remember(msg)
