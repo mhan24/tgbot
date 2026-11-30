@@ -117,6 +117,12 @@ func TestVerificationEndpoint(t *testing.T) {
 	if run("GET", "/other", "", "").Code != 404 || run("POST", "/join?x=1", "{}", "application/json").Code != 404 || run("POST", "/join", "{}", "text/plain").Code != 415 || run("POST", "/join", "{", "application/json").Code != 400 || run("POST", "/join", strings.Repeat("a", 16385), "application/json").Code != 413 {
 		t.Fatal("HTTP request boundary")
 	}
+	h.slots = make(chan struct{}, 1)
+	h.slots <- struct{}{}
+	if run("POST", "/join", "{}", "application/json").Code != 503 || run("GET", "/join", "", "").Code != 200 {
+		t.Fatal("a full verification queue must keep serving the page and its health check")
+	}
+	<-h.slots
 	payload := map[string]any{"initData": testWebIdentity(56), "challenge": nonce, "operation": "question"}
 	post := func(want int) map[string]string {
 		t.Helper()

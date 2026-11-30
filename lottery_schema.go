@@ -36,6 +36,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS lottery_physical_card ON lotteries((` + lotter
 CREATE INDEX IF NOT EXISTS lottery_open ON lotteries(chat, deadline) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS lottery_dirty ON lotteries(chat, id)
 	WHERE card = 0 OR shown_state != state OR shown_count != entrants;
+CREATE TABLE IF NOT EXISTS lottery_card_limits(chat INTEGER PRIMARY KEY, retry_at INTEGER NOT NULL);
+DELETE FROM lottery_card_limits WHERE retry_at<=unixepoch();
 CREATE TABLE IF NOT EXISTS lottery_entries (
 	lottery INTEGER NOT NULL REFERENCES lotteries(id),
 	uid INTEGER NOT NULL CHECK (uid > 0),

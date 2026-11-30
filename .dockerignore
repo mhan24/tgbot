@@ -3,6 +3,3 @@
 !go.sum
 !*.go
 !verify_page.html
-!scripts/
-scripts/*
-!scripts/command_descriptions.json

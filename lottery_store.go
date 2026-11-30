@@ -53,12 +53,18 @@ func (s *lotteryStore) Latest(chat int64) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
-	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE "+lotteryCardChatSQL+"=? AND card=? AND card>0", chat, card))
+	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND "+lotteryCardChatSQL+"=chat AND card=? AND card>0", chat, card))
 }
 
 func (s *lotteryStore) ByKeyword(chat int64, keyword string, now int64) (lotteryRecord, error) {
 	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND state='open' AND card>0 AND awaiting=0 AND (comment_target=0 OR comments<comment_target)
 		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)`, chat, keyword, now))
+}
+
+func (s *lotteryStore) delayCards(chat, retryAt int64) error {
+	_, err := s.db.Exec(`INSERT INTO lottery_card_limits(chat,retry_at) VALUES(?,?)
+		ON CONFLICT(chat) DO UPDATE SET retry_at=max(retry_at,excluded.retry_at)`, chat, retryAt)
+	return err
 }
 
 func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard, sentAt int64) error {

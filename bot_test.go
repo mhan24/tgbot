@@ -217,6 +217,7 @@ func TestMenuRetryDelayAndPermanentFailure(t *testing.T) {
 type identityTelegram struct {
 	*verificationTelegram
 	groupType, channelType string
+	webhook                M
 }
 
 func (a *identityTelegram) Call(method string, p M) (any, error) {
@@ -224,7 +225,7 @@ func (a *identityTelegram) Call(method string, p M) (any, error) {
 	case "getMe":
 		return M{"id": 1234, "username": "testbot"}, nil
 	case "getWebhookInfo":
-		return M{"url": ""}, nil
+		return a.webhook, nil
 	case "getChat":
 		if num(p["chat_id"]) == -1001 {
 			return M{"type": a.groupType}, nil
@@ -242,10 +243,92 @@ func TestIdentifyChecksChatTypesBeforePolling(t *testing.T) {
 		group, channel string
 		valid          bool
 	}{{"supergroup", "channel", true}, {"channel", "supergroup", false}, {"group", "channel", false}, {"supergroup", "supergroup", false}} {
-		f.v.b.api = &identityTelegram{f.api, tc.group, tc.channel}
-		_, err := f.v.b.identify()
+		f.v.b.api = &identityTelegram{f.api, tc.group, tc.channel, M{"url": ""}}
+		err := f.v.b.identify()
 		if (err == nil) != tc.valid {
 			t.Fatal(tc, err)
 		}
+	}
+}
+
+func TestIdentifyRejectsActiveOrMalformedWebhook(t *testing.T) {
+	f := makeVerificationFixture(t)
+	for _, info := range []M{{"url": "https://example.invalid/private-hook"}, {}} {
+		f.v.b.api = &identityTelegram{f.api, "supergroup", "channel", info}
+		if err := f.v.b.identify(); err == nil || strings.Contains(err.Error(), "private-hook") {
+			t.Fatal("preflight accepted a conflicting webhook or exposed its URL", err)
+		}
+	}
+}
+
+func TestCheckpointWriteFailureDoesNotResend(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	update := M{"update_id": 91, "message": M{"chat": M{"type": "private", "id": 42}, "from": M{"id": 42}, "text": "/help"}}
+	f.exec("CREATE TRIGGER fail_checkpoint BEFORE INSERT ON meta BEGIN SELECT RAISE(ABORT,'test write failure'); END")
+	for range 2 {
+		if err := b.checkpoint(update, 0); err == nil {
+			t.Fatal("acknowledged failed checkpoint")
+		}
+	}
+	var processed int
+	if err := b.db.QueryRow("SELECT count(*) FROM processed").Scan(&processed); err != nil || processed != 0 {
+		t.Fatal("checkpoint was partially committed", processed, err)
+	}
+	f.exec("DROP TRIGGER fail_checkpoint")
+	if err := b.checkpoint(update, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.checkpoint(update, 0); err != nil || len(f.api.requests["sendMessage"]) != 1 {
+		t.Fatal("repeated delivery", err)
+	}
+}
+
+func TestPromotionClearsPendingVerification(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.admit(42, "member", "")
+	member := M{"id": 42}
+	err := f.v.b.handle(M{"chat_member": M{"chat": M{"id": f.v.b.group},
+		"old_chat_member": M{"status": "restricted", "is_member": true, "user": member},
+		"new_chat_member": M{"status": "administrator", "user": member}}})
+	if err != nil || f.row(42) != nil {
+		t.Fatal("promotion left an admission action pending", err)
+	}
+}
+
+func TestSQLiteBusyDoesNotAbandonAdmission(t *testing.T) {
+	f := makeVerificationFixture(t)
+	// A separate writer holds the group state while Telegram redelivers.
+	var seq int
+	var name, path string
+	if err := f.db.QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	other, err := openDB(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	f.exec("PRAGMA busy_timeout=1")
+	lock, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec("INSERT INTO meta VALUES('writer','1')"); err != nil {
+		t.Fatal(err)
+	}
+	update := M{"update_id": 31, "chat_join_request": M{"chat": M{"id": f.v.b.group}, "from": M{"id": 42}, "user_chat_id": 42}}
+	for range 6 {
+		err = f.v.b.checkpoint(update, 0)
+		if !temporaryDatabaseError(err) || len(f.v.b.failures) != 0 {
+			t.Fatalf("database lock consumed admission retries: %v", err)
+		}
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.v.b.checkpoint(update, 0); err != nil || f.row(42) == nil || len(f.api.requests["sendMessage"]) != 1 {
+		t.Fatal("admission did not recover", err)
 	}
 }

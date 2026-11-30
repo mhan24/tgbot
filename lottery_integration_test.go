@@ -280,3 +280,19 @@ func TestLotteryAvatarRuleOnExistingRegistrations(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelFinishedDrawDoesNotRepublishDeletedCard(t *testing.T) {
+	f := newLotteryChatTest(t)
+	card := f.create(1, "2人")
+	f.click(card, 11, f.b.group, card.msg)
+	f.click(card, 12, f.b.group, card.msg)
+	f.tick()
+	f.api.errors = map[string]error{"editMessageText": &APIError{Code: 400, Description: "message to edit not found"}}
+	edits := len(f.api.requests["editMessageText"])
+	sends := len(f.api.requests["sendMessage"])
+	f.command(1, 1, "/cancel "+card.id)
+	posts := f.api.requests["sendMessage"][sends:]
+	if len(f.api.requests["editMessageText"]) != edits || len(posts) != 1 || num(posts[0]["chat_id"]) != 1 || !strings.Contains(str(posts[0]["text"]), "已开奖") {
+		t.Fatal("cancel republished a finished draw or omitted the private status", posts)
+	}
+}

@@ -81,7 +81,7 @@ func (b *Bot) maintenance() {
 
 func (b *Bot) checkpoint(update M, started int64) error {
 	id := num(update["update_id"])
-	if id < 0 || update["update_id"] == nil {
+	if id <= 0 {
 		return errors.New("invalid Telegram update ID")
 	}
 	eventTime := started
@@ -99,10 +99,13 @@ func (b *Bot) checkpoint(update M, started int64) error {
 	if err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM processed WHERE id=?)", id).Scan(&seen); err != nil {
 		return err
 	}
-	if !seen && eventTime >= started {
+	if !seen && id != b.awaitingCheckpoint && eventTime >= started {
 		if err := b.dispatch(update); err != nil {
 			return err
 		}
+		// A disk failure below must not repeat a successful Telegram action
+		// when the same update is delivered again to this running process.
+		b.awaitingCheckpoint = id
 	}
 	tx, err := b.db.Begin()
 	if err != nil {
@@ -115,7 +118,11 @@ func (b *Bot) checkpoint(update M, started int64) error {
 	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(key,value) VALUES('offset',?),('offset_updated',?)", id+1, time.Now().Unix()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	b.awaitingCheckpoint = 0
+	return nil
 }
 
 // After a week of inactivity Telegram can choose a lower update ID. Offsets
@@ -145,12 +152,15 @@ func (b *Bot) pollCursor(now int64) (offset, updated int64, err error) {
 // A single outstanding getUpdates call leaves the event loop free to process web
 // completions and retries. Telegram sees the next offset only after SQLite commits.
 func (b *Bot) poll(ctx context.Context) error {
-	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?)", time.Now().Unix()); err != nil {
+	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?)", time.Now().Unix(), b.group); err != nil {
 		return err
 	}
-	var started int64
-	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
+	var started, managed int64
+	if err := b.db.QueryRow("SELECT (SELECT value FROM meta WHERE key='start_time'),(SELECT value FROM meta WHERE key='managed_group')").Scan(&started, &managed); err != nil {
 		return err
+	}
+	if managed != b.group {
+		return fmt.Errorf("此数据库属于主群 %d，请为新主群使用独立的数据目录", managed)
 	}
 	offset, updated, err := b.pollCursor(time.Now().Unix())
 	if err != nil {
@@ -229,12 +239,8 @@ func (b *Bot) poll(ctx context.Context) error {
 }
 
 func (b *Bot) run(ctx context.Context) error {
-	webhook, err := b.identify()
-	if err != nil {
+	if err := b.identify(); err != nil {
 		return err
-	}
-	if webhook {
-		return errors.New("existing Telegram webhook configured; clear it before starting long polling")
 	}
 	handler, err := newTurnstileHandler(b.cfg, b.submitCompletion)
 	if err != nil {

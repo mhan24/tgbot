@@ -102,3 +102,83 @@ func TestForeignKeysEnforcedAcrossConnections(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlyCommandsLeaveUnconfiguredPathEmpty(t *testing.T) {
+	for _, mode := range []string{"--check", "--update-commands", "--healthcheck"} {
+		path := filepath.Join(t.TempDir(), "bot.sqlite3")
+		if err := runCLI(path, []string{mode}); err == nil {
+			t.Fatal("empty configuration accepted", mode)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("read-only command created database", mode, err)
+		}
+	}
+}
+
+func TestGroupChangeProtectsAnInitializedDatabase(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "test.sqlite3"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := saveSettings(db, map[string]string{"GROUP_ID": "-10", "CHANNEL_ID": "-12"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSettings(db, map[string]string{"GROUP_ID": "-11"}, io.Discard); err != nil {
+		t.Fatal("initial setup can correct the group", err)
+	}
+	if _, err := db.Exec("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); INSERT INTO meta VALUES('start_time','100')"); err != nil {
+		t.Fatal(err)
+	}
+	changes := map[string]string{"GROUP_ID": "-10", "AI_MODEL": "changed"}
+	if err := saveSettings(db, changes, io.Discard); err == nil {
+		t.Fatal("older live database could change groups")
+	}
+	if _, err := db.Exec("INSERT INTO meta VALUES('managed_group','-11')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSettings(db, changes, io.Discard); err == nil {
+		t.Fatal("bound database could change groups")
+	}
+	if err := saveSettings(db, map[string]string{"GROUP_ID": "-11", "CHANNEL_ID": "-13"}, io.Discard); err != nil {
+		t.Fatal("same group with new channel", err)
+	}
+	cfg, err := readSettings(db)
+	if err != nil || cfg["GROUP_ID"] != "-11" || cfg["AI_MODEL"] != "" {
+		t.Fatal("failed group change was committed", err)
+	}
+	if _, err := db.Exec("UPDATE settings SET value='-14' WHERE key='GROUP_ID'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDatabaseGroup(db, -14); err == nil {
+		t.Fatal("direct settings edit overrode group binding")
+	}
+}
+
+func TestConcurrentSettingsEditsValidateCommittedPair(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "settings.sqlite3"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := saveSettings(db, map[string]string{"GROUP_ID": "-100", "CHANNEL_ID": "-200"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	for _, key := range []string{"GROUP_ID", "CHANNEL_ID"} {
+		go func() {
+			<-start
+			done <- saveSettings(db, map[string]string{key: "-300"}, io.Discard)
+		}()
+	}
+	close(start)
+	first, second := <-done, <-done
+	if (first == nil) == (second == nil) {
+		t.Fatalf("expected one edit to commit: %v / %v", first, second)
+	}
+	cfg, err := readSettings(db)
+	if err != nil || cfg["GROUP_ID"] == cfg["CHANNEL_ID"] {
+		t.Fatal("inconsistent group and channel", err)
+	}
+}

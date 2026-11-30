@@ -149,10 +149,14 @@ func TestAISplitKeepsUTF16AndEntities(t *testing.T) {
 
 func TestAIBudgetPreventsRetry(t *testing.T) {
 	n := 0
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n++; w.WriteHeader(429) }))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(429)
+	}))
 	defer s.Close()
 	a := newAI(map[string]string{"AI_API_BASE": s.URL})
-	_, err := a.chat(nil, time.Now().Add(time.Second))
+	_, err := a.chat(nil, time.Now().Add(time.Minute))
 	if err == nil || !strings.Contains(err.Error(), "限流") || n != 1 {
 		t.Fatalf("calls=%d, error=%v", n, err)
 	}
@@ -191,6 +195,21 @@ func TestChatAIHandlesUTF16AndConversation(t *testing.T) {
 	}
 	if id := aiImageID(M{"photo": []any{M{"file_id": "small"}, M{"file_id": "oversize", "file_size": maxAIImageBytes + 1}}}); id != "small" {
 		t.Error("did not use smaller photo")
+	}
+}
+
+func TestAIUsesOnlySelectedQuote(t *testing.T) {
+	chat := newChatAI(&Bot{group: -1, ai: newAI(map[string]string{"AI_API_KEY": "fixture"})})
+	original := M{"message_id": 1, "chat": M{"id": -1}, "from": M{"id": 7}, "text": "前文，选中的这句话，后文。"}
+	chat.Remember(original)
+	request := M{"message_id": 2, "reply_to_message": original, "quote": M{"text": "选中的这句话", "is_manual": true}}
+	history := chat.history(request)
+	if history.quote != "选中的这句话" || len(history.lines) != 1 || history.lines[0] != "[引用] 成员：选中的这句话" {
+		t.Fatalf("selected quote expanded: %#v", history)
+	}
+	request["quote"] = M{"text": ""}
+	if history = chat.history(request); history.quote != "" || len(history.lines) != 0 {
+		t.Fatalf("empty partial quote expanded: %#v", history)
 	}
 }
 
@@ -242,5 +261,46 @@ func TestChatAIShutdownCancelsActiveAndQueuedReplies(t *testing.T) {
 	c.workers.Wait()
 	if c.running != 0 || len(modelStarted) != 0 || replies.Load() != 0 || reactions.Load() != 2 {
 		t.Fatalf("running=%d extra model requests=%d replies=%d reactions=%d", c.running, len(modelStarted), replies.Load(), reactions.Load())
+	}
+}
+
+func TestAIReplyRetainsAnswerDuringFloodWait(t *testing.T) {
+	var sends, models atomic.Int32
+	var rejectedAt time.Time
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat/completions":
+			models.Add(1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"回答"}}]}`)
+		case "/sendMessage":
+			var body M
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(str(body["text"]), "回答") || num(body["message_thread_id"]) != 42 {
+				t.Error("answer was lost or moved to a different topic", body, err)
+			}
+			if sends.Add(1) == 1 {
+				rejectedAt = time.Now()
+				w.WriteHeader(429)
+				fmt.Fprint(w, `{"ok":false,"parameters":{"retry_after":1}}`)
+				return
+			}
+			if time.Since(rejectedAt) < time.Second {
+				t.Error("answer retried before Telegram's flood wait elapsed")
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":11}}`)
+		default:
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		}
+	}))
+	defer s.Close()
+	a := newAI(map[string]string{"AI_API_BASE": s.URL, "AI_API_KEY": "fixture"})
+	api := NewTelegram("fixture")
+	api.base = s.URL + "/"
+	c := newChatAI(&Bot{ai: a, api: api})
+	if err := c.Reply(M{"chat": M{"id": -1}, "message_id": 10, "message_thread_id": 42, "from": M{"id": 7}}, "怎么处理"); err != nil {
+		t.Fatal(err)
+	}
+	c.workers.Wait()
+	if sends.Load() != 2 || models.Load() != 1 {
+		t.Fatalf("reply attempts %d, model calls %d", sends.Load(), models.Load())
 	}
 }

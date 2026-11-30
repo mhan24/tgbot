@@ -153,13 +153,6 @@ func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		w.WriteHeader(503)
-		return
-	}
 	if r.URL.EscapedPath() != h.path {
 		http.NotFound(w, r)
 		return
@@ -185,6 +178,13 @@ func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength > maxVerificationBody || r.ContentLength == 0 {
 		w.WriteHeader(413)
+		return
+	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		w.WriteHeader(503)
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxVerificationBody))

@@ -77,15 +77,16 @@ func (a *AI) SearchEnabled() bool { return a.exaKey != "" }
 func (a *AI) AdEnabled() bool     { return a.typesafeKey != "" }
 
 type aiError struct {
-	code    int
 	message string
+	cause   error
 }
 
 func (e *aiError) Error() string { return e.message }
+func (e *aiError) Unwrap() error { return e.cause }
 
 func (a *AI) post(url string, body M, header, key string, timeout time.Duration) (M, error) {
 	if timeout <= 0 {
-		return nil, &aiError{0, aiUnavailable}
+		return nil, errors.New(aiUnavailable)
 	}
 	data, err := httpJSONContext(a.ctx, "POST", url, body, map[string]string{header: key}, timeout)
 	if err == nil {
@@ -105,7 +106,7 @@ func (a *AI) post(url string, body M, header, key string, timeout time.Duration)
 	case 404:
 		message = "AI 接口或模型不存在：请检查 AI_API_BASE 与 AI_MODEL 配置。"
 	}
-	return nil, &aiError{code, message}
+	return nil, &aiError{message, err}
 }
 
 func clipRunes(text string, limit int) string {
@@ -190,7 +191,7 @@ func (a *AI) searchMessages(probe string, deadline time.Time) (messages []M, jud
 	}
 	items, ok := a.search(probe, deadline)
 	if !ok {
-		return nil, judge, "联网失败"
+		return []M{{"role": "system", "content": searchFailed}}, judge, "联网失败"
 	}
 	if len(items) == 0 {
 		return []M{{"role": "system", "content": searchEmpty}}, judge, "已联网（无结果）"
@@ -205,14 +206,15 @@ func (a *AI) chat(messages []M, deadline time.Time) (M, error) {
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		data, err = a.post(a.base+"/chat/completions", body, "Authorization", "Bearer "+a.key, min(a.timeout, time.Until(deadline)))
-		var service *aiError
-		if attempt != 0 || !errors.As(err, &service) || (service.code != 0 && service.code != 429 && service.code < 500) || time.Until(deadline) <= 1500*time.Millisecond {
+		var status *HTTPStatus
+		delay := httpRetryDelay(err, 1500*time.Millisecond)
+		if err == nil || attempt != 0 || (errors.As(err, &status) && status.Code != 429 && status.Code < 500) || time.Until(deadline) <= delay {
 			break
 		}
 		select {
 		case <-a.ctx.Done():
 			return nil, a.ctx.Err()
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 	return data, err
@@ -237,7 +239,7 @@ func (a *AI) answer(messages []M, deadline time.Time) (string, string, error) {
 		}
 		messages = append(messages, M{"role": "user", "content": "请直接给出最终回答，不要输出推理过程。"})
 	}
-	return "", "", &aiError{0, aiEmpty}
+	return "", "", errors.New(aiEmpty)
 }
 
 func imagePart(data []byte) M {
@@ -258,10 +260,10 @@ var markdownMarkers = regexp.MustCompile("(?m)\\*\\*|__|`{3,}[a-zA-Z]*|^[ \\t]{0
 func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, error) {
 	question = strings.Join(strings.Fields(question), " ")
 	if question == "" {
-		return nil, &aiError{0, aiUsage}
+		return nil, errors.New(aiUsage)
 	}
 	if utf8.RuneCountInString(question) > 1000 {
-		return nil, &aiError{0, "问题太长：请控制在 1000 字以内。"}
+		return nil, errors.New("问题太长：请控制在 1000 字以内。")
 	}
 	deadline := time.Now().Add(100 * time.Second)
 	messages := []M{{"role": "system", "content": a.system}}
@@ -280,8 +282,8 @@ func (a *AI) Ask(question string, history aiHistory, image []byte) ([]string, er
 	}
 	messages = append(messages, M{"role": "user", "content": content})
 	answer, model, err := a.answer(messages, deadline)
-	var service *aiError
-	if part != nil && errors.As(err, &service) && (service.code == 400 || service.code == 404 || service.code == 422) {
+	var status *HTTPStatus
+	if part != nil && errors.As(err, &status) && (status.Code == 400 || status.Code == 404 || status.Code == 422) {
 		messages[len(messages)-1] = M{"role": "system", "content": "附图未能发送，本次只能根据文字回答。"}
 		messages = append(messages, M{"role": "user", "content": question})
 		answer, model, err = a.answer(messages, deadline)

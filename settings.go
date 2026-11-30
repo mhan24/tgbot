@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"golang.org/x/term"
 )
 
@@ -64,7 +64,20 @@ func openDB(path string, readonly bool) (*sql.DB, error) {
 	}
 	return db, nil
 }
-func readSettings(db *sql.DB) (map[string]string, error) {
+func temporaryDatabaseError(err error) bool {
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code {
+		case sqlite3.ErrBusy, sqlite3.ErrLocked, sqlite3.ErrIoErr, sqlite3.ErrFull, sqlite3.ErrReadonly, sqlite3.ErrCantOpen:
+			return true
+		}
+	}
+	return false
+}
+
+func readSettings(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}) (map[string]string, error) {
 	rows, err := db.Query("SELECT key,value FROM settings")
 	if err != nil {
 		return nil, err
@@ -94,6 +107,26 @@ func configuredChats(cfg map[string]string) (int64, int64, error) {
 		return 0, 0, errors.New("TELEGRAM_CHANNEL 需要填写频道用户名或 Telegram 邀请链接")
 	}
 	return group, channel, nil
+}
+
+// Verification rows and moderation warnings are local to one managed group.
+// Older databases have a start time and the original GROUP_ID in settings.
+func checkDatabaseGroup(db interface{ QueryRow(string, ...any) *sql.Row }, group int64) error {
+	var hasMeta bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')").Scan(&hasMeta); err != nil || !hasMeta {
+		return err
+	}
+	var stored int64
+	err := db.QueryRow(`SELECT coalesce(
+		(SELECT value FROM meta WHERE key='managed_group'),
+		(SELECT value FROM settings WHERE key='GROUP_ID' AND EXISTS(SELECT 1 FROM meta WHERE key='start_time')),0)`).Scan(&stored)
+	if err != nil {
+		return err
+	}
+	if stored != 0 && stored != group {
+		return fmt.Errorf("此数据库属于主群 %d，请为新主群使用独立的数据目录", stored)
+	}
+	return nil
 }
 
 func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) error {
@@ -154,6 +187,40 @@ func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) erro
 		changes[key] = value
 		current[key] = value
 	}
+	return saveSettings(db, changes, output)
+}
+
+func saveSettings(db *sql.DB, changes map[string]string, output io.Writer) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if raw, ok := changes["GROUP_ID"]; ok {
+		group, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return err
+		}
+		if err := checkDatabaseGroup(tx, group); err != nil {
+			return err
+		}
+	}
+	for key, value := range changes {
+		if value == "" {
+			_, err = tx.Exec("DELETE FROM settings WHERE key=?", key)
+		} else {
+			_, err = tx.Exec("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", key, value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	// Validate the effective settings after taking the write lock. Another
+	// configure session may have saved changes while this user was typing.
+	current, err := readSettings(tx)
+	if err != nil {
+		return err
+	}
 	if current["GROUP_ID"] != "" && current["CHANNEL_ID"] != "" {
 		if _, _, err := configuredChats(current); err != nil {
 			return err
@@ -168,21 +235,6 @@ func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) erro
 	}
 	if ready {
 		if err := validateTurnstile(current); err != nil {
-			return err
-		}
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for key, value := range changes {
-		if value == "" {
-			_, err = tx.Exec("DELETE FROM settings WHERE key=?", key)
-		} else {
-			_, err = tx.Exec("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", key, value)
-		}
-		if err != nil {
 			return err
 		}
 	}

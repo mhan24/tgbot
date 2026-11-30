@@ -19,8 +19,8 @@ import (
 const rateUsage = "用法：/rate 100 USD CNY，或 /rate USD CNY。"
 
 var errRateUnavailable = errors.New("汇率服务暂时不可用，请稍后重试。")
-var amountPattern = regexp.MustCompile(`^[0-9]{1,15}(\.[0-9]{1,8})?$`)
-var amountSeparators = strings.NewReplacer(",", "", "_", "", " ", "", "　", "")
+var amountPattern = regexp.MustCompile(`^(?:[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,3}(?:_[0-9]{3}){1,4})(?:\.[0-9]{1,8})?$`)
+var amountSeparators = strings.NewReplacer(",", "", "_", "")
 
 type Exchange struct {
 	db          *sql.DB
@@ -58,7 +58,7 @@ func (e *Exchange) usdRates() (rates M, stamp int64, err error) {
 	payload, err := httpJSON(http.MethodGet, e.url, nil, nil, 6*time.Second)
 	rates = obj(payload["rates"])
 	if err != nil || len(rates) == 0 {
-		e.failedUntil = time.Now().Add(30 * time.Second)
+		e.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
 		return nil, 0, errRateUnavailable
 	}
 	stamp = num(payload["timestamp"])
@@ -122,12 +122,13 @@ func (e *Exchange) Convert(args []string) (string, error) {
 	}
 	raw := "1"
 	if len(args) == 3 {
-		raw = amountSeparators.Replace(args[0])
+		raw = args[0]
 		args = args[1:]
 	}
 	if !amountPattern.MatchString(raw) {
 		return "", errors.New("金额格式不正确：最多 15 位整数、8 位小数，不接受负数与科学计数。")
 	}
+	raw = amountSeparators.Replace(raw)
 	amount, _ := new(big.Rat).SetString(raw)
 	rates, stamp, err := e.usdRates()
 	if err != nil {

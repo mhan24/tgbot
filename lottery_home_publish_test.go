@@ -97,3 +97,90 @@ func TestTimedDrawStartsWithFirstPublishedCard(t *testing.T) {
 		t.Fatal("could not cancel an unpublished draw", cancelled, err)
 	}
 }
+
+type limitedCardAPI struct {
+	Telegram
+	chat     int64
+	limited  bool
+	attempts int
+}
+
+func (a *limitedCardAPI) Call(method string, p M) (any, error) {
+	if method == "sendMessage" && num(p["chat_id"]) == a.chat {
+		a.attempts++
+		if a.limited {
+			return nil, &APIError{Method: method, Code: 429, RetryAfter: 900}
+		}
+	}
+	return a.Telegram.Call(method, p)
+}
+
+func TestFirstCardFloodWaitPersistsAndOtherDrawFinishes(t *testing.T) {
+	f := newLotteryChatTest(t)
+	owner := makeTargetOwnerMock(f)
+	owner.owned[owner.group], owner.owned[owner.channel] = true, true
+	other := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group}, "")
+	f.tick()
+	if _, err := f.b.db.Exec("UPDATE lotteries SET deadline=1 WHERE id=?", other.ID); err != nil {
+		t.Fatal(err)
+	}
+	r := f.targetDraw(910, lotteryOptions{PublishSet: true, PublishChat: owner.group, PublishChannel: owner.channel}, "")
+	blocked := &limitedCardAPI{Telegram: owner, chat: owner.group, limited: true}
+	f.b.api = blocked
+	prompt := lotteryDraft{Chat: 1, Prompt: 911}
+	if err := f.b.deliverConfirmedDraft(M{"id": "first"}, prompt, r); err != nil {
+		t.Fatal(err)
+	}
+	var retryAt int64
+	if err := f.b.db.QueryRow("SELECT retry_at FROM lottery_card_limits WHERE chat=?", owner.group).Scan(&retryAt); err != nil || retryAt < time.Now().Unix()+895 {
+		t.Fatal("initial confirmation lost server wait", retryAt, err)
+	}
+	f.start()
+	f.b.api = blocked
+	if err := f.b.deliverConfirmedDraft(M{"id": "again"}, prompt, r); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	if blocked.attempts != 1 || len(owner.posts[owner.channel]) != 0 {
+		t.Fatal("retried a blocked first card or posted a copy prematurely", blocked.attempts, owner.posts)
+	}
+	var receipt int
+	if err := f.b.db.QueryRow("SELECT message FROM lottery_announcements WHERE lottery=? AND chat=?", other.ID, f.b.group).Scan(&receipt); err != nil || receipt <= 0 {
+		t.Fatal("unrelated draw did not announce while first room was limited", receipt, err)
+	}
+	if _, err := f.b.db.Exec("UPDATE lottery_card_limits SET retry_at=0"); err != nil {
+		t.Fatal(err)
+	}
+	blocked.limited = false
+	f.tick()
+	if blocked.attempts != 2 || len(owner.posts[owner.group]) != 1 || len(owner.posts[owner.channel]) != 1 {
+		t.Fatal("deferred card and its approved copy did not recover", blocked.attempts, owner.posts)
+	}
+}
+
+func TestPartnerCardFloodWaitAlsoAppliesToOtherDrawsInRoom(t *testing.T) {
+	f := newLotteryChatTest(t)
+	owner := makeTargetOwnerMock(f)
+	owner.owned[owner.channel] = true
+	r := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group, PublishChannel: owner.channel}, "")
+	api := &limitedCardAPI{Telegram: owner, chat: owner.channel, limited: true}
+	f.b.api = api
+	f.tick()
+	if api.attempts != 1 || len(owner.posts[f.b.group]) != 1 {
+		t.Fatal("missing initial publication attempts", api.attempts)
+	}
+	f.start()
+	f.b.api = api
+	other := f.targetDraw(910, lotteryOptions{PublishSet: true, PublishChannel: owner.channel}, "")
+	if err := f.b.publishLottery(other); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	if api.attempts != 1 {
+		t.Fatal("a new draw bypassed the partner room's flood wait")
+	}
+	var until int64
+	if err := f.b.db.QueryRow("SELECT retry_at FROM lottery_partners WHERE lottery=? AND chat=?", r.ID, owner.channel).Scan(&until); err != nil || until < time.Now().Unix()+895 {
+		t.Fatal(until, err)
+	}
+}

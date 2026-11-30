@@ -352,6 +352,10 @@ func (b *Bot) partnerCardText(r lotteryRecord) string {
 }
 
 func (b *Bot) updatePartnerCard(r lotteryRecord, p partnerDelivery) error {
+	if r.State == "cancelled" && p.card == 0 {
+		_, err := b.db.Exec("UPDATE lottery_partners SET done=1,problem=0,retry_at=0 WHERE lottery=? AND chat=? AND card=0", r.ID, p.chat)
+		return err
+	}
 	body := b.partnerCardText(r)
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 	if p.digest == digest && p.card > 0 {
@@ -385,7 +389,8 @@ func (b *Bot) updatePartnerCard(r lotteryRecord, p partnerDelivery) error {
 }
 
 func (b *Bot) syncPartnerCards(r lotteryRecord, now int64) error {
-	rows, err := b.db.Query(`SELECT chat,card,digest FROM lottery_partners WHERE lottery=? AND decision='yes' AND done=0 AND retry_at<=? ORDER BY chat`, r.ID, now)
+	rows, err := b.db.Query(`SELECT chat,card,digest FROM lottery_partners AS p WHERE lottery=? AND decision='yes' AND done=0 AND retry_at<=?
+		AND NOT EXISTS(SELECT 1 FROM lottery_card_limits c WHERE c.chat=p.chat AND c.retry_at>?) ORDER BY chat`, r.ID, now, now)
 	if err != nil {
 		return err
 	}
@@ -412,7 +417,11 @@ func (b *Bot) syncPartnerCards(r lotteryRecord, now int64) error {
 				if api.Permanent() {
 					wait = max(wait, 300)
 				}
-				_, saveErr := b.db.Exec("UPDATE lottery_partners SET retry_at=?,problem=1 WHERE lottery=? AND chat=?", now+int64(wait), r.ID, p.chat)
+				retryAt := time.Now().Unix() + int64(wait)
+				if api.Code == 429 {
+					err = b.lotteries.delayCards(p.chat, retryAt)
+				}
+				_, saveErr := b.db.Exec("UPDATE lottery_partners SET retry_at=?,problem=1 WHERE lottery=? AND chat=?", retryAt, r.ID, p.chat)
 				err = errors.Join(err, saveErr)
 			}
 			if first == nil {

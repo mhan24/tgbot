@@ -97,9 +97,25 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 		}
 		return nil, &APIError{method, code, description, wait}
 	}
-	result, ok := reply["result"]
-	if !ok {
-		return nil, &APIError{method, 503, "Missing API result", 5}
+	result := reply["result"]
+	if result == nil || result == false {
+		return nil, &APIError{method, 503, "Missing or unsuccessful API result", 5}
+	}
+	switch method {
+	case "getUpdates":
+		if _, ok := result.([]any); !ok {
+			return nil, &APIError{method, 503, "Invalid update list", 5}
+		}
+	case "getChatMember":
+		switch obj(result)["status"] {
+		case "creator", "administrator", "member", "left", "kicked":
+		case "restricted":
+			if _, ok := obj(result)["is_member"].(bool); !ok {
+				return nil, &APIError{method, 503, "Invalid restriction status", 5}
+			}
+		default:
+			return nil, &APIError{method, 503, "Unknown membership status", 5}
+		}
 	}
 	return result, nil
 }

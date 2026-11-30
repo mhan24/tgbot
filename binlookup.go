@@ -122,7 +122,7 @@ func (b *BinLookup) Query(args []string) (string, error) {
 		if errors.As(err, &status) && status.Code == 404 {
 			return "", notListed
 		}
-		b.failedUntil = time.Now().Add(30 * time.Second)
+		b.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
 		if status != nil && status.Code == 429 {
 			return "", errors.New("BIN 查询上游限流，请稍后再试。")
 		}

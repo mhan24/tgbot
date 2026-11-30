@@ -304,6 +304,13 @@ func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
 	if !active(origin) {
 		return reply("邀请人已不在本群。")
 	}
+	pending, err := b.verification.Pending(inviter)
+	if err != nil {
+		return true, err
+	}
+	if pending {
+		return reply("邀请人需要先完成本群入群验证。")
+	}
 	var seen bool
 	err = b.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM lottery_known_members WHERE chat=? AND uid=?
 		UNION ALL SELECT 1 FROM lottery_accounts WHERE chat=? AND uid=?
@@ -418,7 +425,7 @@ func (b *Bot) closeLotteryInviteLinks() error {
 	var link string
 	now := time.Now().Unix()
 	err := b.db.QueryRow(`SELECT l.id,l.chat,i.link FROM lottery_invite_links i JOIN lotteries l ON l.id=i.lottery
-		WHERE l.state!='open' AND i.revoke_after<=? ORDER BY i.revoke_after, l.id LIMIT 1`, now).Scan(&id, &chat, &link)
+		WHERE l.chat=? AND l.state!='open' AND i.revoke_after<=? ORDER BY i.revoke_after, l.id LIMIT 1`, b.group, now).Scan(&id, &chat, &link)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
