@@ -59,26 +59,35 @@ func (b *Bot) sendLotteryAnnouncement(a lotteryAnnouncement, r lotteryRecord) (i
 		return 0, err
 	}
 	message := obj(result)
-	id := num(message["message_id"])
-	if id <= 0 || (message["chat"] != nil && num(obj(message["chat"])["id"]) != a.Chat) {
+	id, ok := telegramNonnegativeInt(message["message_id"])
+	if !ok || num(obj(message["chat"])["id"]) != a.Chat {
 		return 0, errors.New("Telegram returned an invalid result announcement receipt")
+	}
+	if id == 0 {
+		// Telegram accepted the send. This one-way notice never needs an edit.
+		return scheduledAnnouncement, nil
 	}
 	return id, nil
 }
 
 func (b *Bot) syncLotteryAnnouncements() error {
 	const batch = 8
+	var firstErr error
 	for range batch {
 		a, err := b.lotteries.claimAnnouncement(b.group, time.Now().Unix())
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return firstErr
 		}
 		if err != nil {
-			return err
+			return errors.Join(firstErr, err)
 		}
 		r, err := b.lotteries.Get(b.group, a.Lottery)
 		if err != nil {
-			return err
+			// The claim already defers this row. Other results can still be delivered.
+			if firstErr == nil {
+				firstErr = fmt.Errorf("lottery %d announcement: %w", a.Lottery, err)
+			}
+			continue
 		}
 		id, sendErr := b.sendLotteryAnnouncement(a, r)
 		var retryAt int64
@@ -92,14 +101,14 @@ func (b *Bot) syncLotteryAnnouncements() error {
 				}
 				delay = max(delay, api.RetryAfter)
 				if api.Code == 429 {
-					return b.lotteries.delayAnnouncements(a, time.Now().Unix()+int64(delay))
+					return errors.Join(firstErr, b.lotteries.delayAnnouncements(a, time.Now().Unix()+int64(delay)))
 				}
 			}
 			retryAt = time.Now().Unix() + int64(delay)
 		}
 		if err := b.lotteries.finishAnnouncement(a, id, retryAt); err != nil {
-			return err
+			return errors.Join(firstErr, err)
 		}
 	}
-	return nil
+	return firstErr
 }

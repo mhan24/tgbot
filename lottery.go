@@ -52,6 +52,9 @@ func (b *Bot) lotteryCommand(msg M, command string, args []string) error {
 	if command == "/create" {
 		return b.createLottery(msg, chat, args)
 	}
+	if len(args) == 0 && msg["external_reply"] != nil {
+		return b.commandReply(msg, "跨聊天或跨话题回复时，请在 "+command+" 后填写抽奖编号。")
+	}
 	if command == "/cancel" && len(args) == 0 {
 		d, err := b.lotteries.Draft(chat, uid)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -232,15 +235,15 @@ func (b *Bot) lotteryCallback(q M) error {
 
 func (b *Bot) joinLotteryMember(r lotteryRecord, user M) (string, error) {
 	uid := num(user["id"])
-	member, err := b.member(r.Chat, uid)
+	present, err := b.activeMember(r.Chat, uid)
 	if err != nil {
 		return "unavailable", err
 	}
-	if !active(member) {
+	if !present {
 		return "ineligible", nil
 	}
 	if r.Options.RequireChannel {
-		subscribed, err := b.subscribed(uid)
+		subscribed, err := b.activeMember(b.channel, uid)
 		if err != nil {
 			return "unavailable", err
 		}
@@ -261,8 +264,8 @@ func (b *Bot) joinLotteryMember(r lotteryRecord, user M) (string, error) {
 }
 
 func originalLotteryMessage(msg M) bool {
-	return msg["sender_chat"] == nil && msg["via_bot"] == nil && msg["forward_origin"] == nil &&
-		msg["forward_date"] == nil && msg["edit_date"] == nil && !flag(msg["is_automatic_forward"]) && !flag(obj(msg["from"])["is_bot"])
+	return msg["sender_chat"] == nil && msg["via_bot"] == nil && msg["edit_date"] == nil &&
+		!forwardedMessage(msg) && !flag(obj(msg["from"])["is_bot"])
 }
 
 func (b *Bot) matchLotteryKeyword(msg M) (lotteryRecord, error) {
@@ -320,9 +323,13 @@ func (b *Bot) publishLottery(r lotteryRecord) error {
 	err := b.sendLotteryCard(r)
 	failed := err != nil
 	var api *APIError
-	if errors.As(err, &api) && api.Code == 429 {
-		retryAt := time.Now().Add(telegramRetryDelay(err, 5*time.Second)).Unix()
-		err = b.lotteries.delayCards(chat, retryAt)
+	if errors.As(err, &api) && (api.chatUnavailable() || api.Code == 429) {
+		minimum := 5 * time.Second
+		if api.chatUnavailable() {
+			minimum = 5 * time.Minute
+			log.Printf("lottery %d publication to %d: %v", r.ID, chat, err)
+		}
+		err = b.lotteries.delayCards(chat, time.Now().Add(telegramRetryDelay(err, minimum)).Unix())
 	}
 	return errors.Join(err, b.reportLotteryPublication(r, failed))
 }
@@ -333,17 +340,12 @@ func (b *Bot) sendLotteryCard(r lotteryRecord) error {
 	if chat != b.group {
 		text += "\n\n报名须为主群成员：" + html.EscapeString(b.groupLabel)
 	}
-	var apiErr *APIError
 	if r.Card != 0 {
 		_, err := b.call("editMessageText", M{"chat_id": chat, "message_id": r.Card, "parse_mode": "HTML", "text": text, "reply_markup": keyboard})
-		if err == nil || errors.As(err, &apiErr) && apiErr.Code == 400 && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified") {
+		if err == nil || telegramEditError(err, "message is not modified") {
 			return b.lotteries.Published(r.Chat, r.ID, r.State, r.Count)
 		}
-		if !errors.As(err, &apiErr) || apiErr.Code != 400 {
-			return err
-		}
-		description := strings.ToLower(apiErr.Description)
-		if !strings.Contains(description, "message to edit not found") && !strings.Contains(description, "message can't be edited") {
+		if !telegramEditError(err, "message to edit not found", "message can't be edited") {
 			return err
 		}
 	}
@@ -377,7 +379,7 @@ func (b *Bot) lotteryTick() error {
 			_, err = b.finishLottery(r, false, now)
 		}
 		if err != nil && firstErr == nil {
-			firstErr = err
+			firstErr = fmt.Errorf("lottery %d draw: %w", id, err)
 		}
 		if time.Now().After(checkUntil) {
 			break
@@ -389,11 +391,11 @@ func (b *Bot) lotteryTick() error {
 	}
 	for _, id := range ids {
 		r, err := b.lotteries.Get(b.group, id)
-		if err != nil {
-			return err
+		if err == nil {
+			err = b.publishLottery(r)
 		}
-		if err = b.publishLottery(r); err != nil && firstErr == nil {
-			firstErr = err
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("lottery %d publication: %w", id, err)
 		}
 	}
 	return errors.Join(firstErr, b.syncLotteryPartners(), b.syncLotteryAnnouncements(), b.syncLotteryPins(), b.closeLotteryInviteLinks())

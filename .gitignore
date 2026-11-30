@@ -2,6 +2,7 @@
 .env.*
 /compose.override.yaml
 /tgbot
+/tgbot-bot.tar
 *.sqlite3*
 /data/
 .runtime.env

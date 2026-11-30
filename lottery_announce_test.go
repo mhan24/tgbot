@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +104,50 @@ func TestLotteryAnnouncementMultiPrizeAndReceipt(t *testing.T) {
 	}
 }
 
+func TestLotteryTickDeliversOtherResultsAfterUnreadableDraw(t *testing.T) {
+	for _, state := range []string{"open", "drawn"} {
+		t.Run(state, func(t *testing.T) {
+			f := newLotteryChatTest(t)
+			b := f.b
+			for i := int64(1); i <= 2; i++ {
+				r, err := b.lotteries.Create(b.group, 1, i, "礼盒", 1, 1, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.lotteries.SetCard(b.group, r.ID, 100+i); err != nil {
+					t.Fatal(err)
+				}
+				if state == "drawn" {
+					if _, err := b.lotteries.Finish(b.group, r.ID, false, time.Now().Unix()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := b.db.Exec("UPDATE lotteries SET winners='invalid',shown_count=-1 WHERE id=1"); err != nil {
+				t.Fatal(err)
+			}
+			api := &announcementTelegram{Telegram: f.api}
+			b.api = api
+			if err := b.lotteryTick(); err == nil {
+				t.Fatal("unreadable draw was not reported")
+			}
+			if len(api.posts) != 1 || !strings.Contains(str(api.posts[0]["text"]), "#2 已开奖") {
+				t.Fatalf("unrelated result announcement not delivered: %v", api.posts)
+			}
+			var savedState, winners string
+			if err := b.db.QueryRow("SELECT state,winners FROM lotteries WHERE id=1").Scan(&savedState, &winners); err != nil || savedState != state || winners != "invalid" {
+				t.Fatal("unreadable lottery was modified", savedState, winners, err)
+			}
+			if state == "drawn" {
+				var pending bool
+				if err := b.db.QueryRow("SELECT message=0 AND retry_at>unixepoch() FROM lottery_announcements WHERE lottery=1").Scan(&pending); err != nil || !pending {
+					t.Fatal("lost pending result", pending, err)
+				}
+			}
+		})
+	}
+}
+
 func TestLotteryAnnouncementDeliveryRecovery(t *testing.T) {
 	f := newLotteryChatTest(t)
 	owner := makeTargetOwnerMock(f)
@@ -150,7 +196,7 @@ func TestLotteryAnnouncementDeliveryRecovery(t *testing.T) {
 		if num(p["chat_id"]) == f.b.group {
 			return nil, errors.New("network unavailable")
 		}
-		return M{"message_id": 197}, nil
+		return M{"message_id": 197, "chat": M{"id": p["chat_id"]}}, nil
 	}
 	run()
 	run()
@@ -165,5 +211,43 @@ func TestLotteryAnnouncementDeliveryRecovery(t *testing.T) {
 	run()
 	if len(api.posts) != 4 || num(api.posts[3]["chat_id"]) != f.b.group {
 		t.Fatal("did not retry only the failed announcement", api.posts)
+	}
+}
+
+func TestScheduledResultAnnouncementSurvivesRestart(t *testing.T) {
+	f := newLotteryChatTest(t)
+	card := f.create(f.b.group, "2人")
+	f.click(card, 41, f.b.group, card.msg)
+	f.click(card, 42, f.b.group, card.msg)
+	draw, err := f.b.lotteries.ByCard(f.b.group, card.msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.b.finishLottery(draw, false, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sendMessage" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		posts++
+		fmt.Fprintf(w, `{"ok":true,"result":{"chat":{"id":%d},"message_id":0}}`, draw.Chat)
+	}))
+	defer server.Close()
+	api := &TelegramAPI{base: server.URL + "/", client: server.Client()}
+	for range 2 {
+		f.start()
+		f.b.api = api
+		if err := f.b.syncLotteryAnnouncements(); err != nil {
+			t.Fatal(err)
+		}
+		// Advance all retry deadlines to exercise the next delivery attempt.
+		if _, err := f.b.db.Exec("UPDATE lottery_announcements SET retry_at=0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if posts != 1 {
+		t.Fatalf("Telegram accepted the same result %d times", posts)
 	}
 }

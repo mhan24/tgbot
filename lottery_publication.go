@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -13,6 +14,29 @@ import (
 const lotteryCardChatSQL = `(CASE WHEN json_extract(options,'$.PublishSet') THEN
 	coalesce(nullif(json_extract(options,'$.PublishChat'),0),json_extract(options,'$.PublishChannel'))
 	ELSE chat END)`
+
+// Published links and labels can change on restart without any change to the draw.
+func (b *Bot) refreshLotteryCardSettings(tx *sql.Tx) error {
+	settings := fmt.Sprintf("%q %q %q", b.username, b.channelURL, b.groupLabel)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(settings)))
+	res, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('lottery_card_settings',?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value`, digest)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	const affected = `chat=? AND state='open' AND card>0 AND
+		(json_extract(options,'$.RequireChannel') OR json_extract(options,'$.MinInvites')>0 OR ` + lotteryCardChatSQL + `!=chat)`
+	_, err = tx.Exec(`UPDATE lotteries SET shown_count=-1 WHERE `+affected+`;
+		UPDATE lottery_partners SET digest='' WHERE done=0 AND card>0 AND lottery IN
+		(SELECT id FROM lotteries WHERE `+affected+`);
+		UPDATE lottery_signings SET shown=0 WHERE lottery IN
+		(SELECT id FROM lotteries WHERE chat=? AND state='open' AND awaiting=1)`, b.group, b.group, b.group)
+	return err
+}
 
 func (r lotteryRecord) PublicationChat() int64 {
 	if !r.Options.PublishSet {
@@ -106,17 +130,12 @@ func (b *Bot) publicationApprovals(o lotteryOptions, owner int64) (map[int64]boo
 			}
 			continue
 		}
-		info, err := b.partnerChat(chat)
+		info, err := b.partnerChat(chat, o.Pin)
 		if err != nil {
 			return nil, err
 		}
 		if o.PublishSet && (chat == o.PublishChannel && info["type"] != "channel" || chat == o.PublishChat && info["type"] == "channel") {
 			return nil, errors.New("发布地址的类型已经改变，请重新选择群或频道。")
-		}
-		if o.Pin {
-			if err = b.validateLotteryPin(chat); err != nil {
-				return nil, err
-			}
 		}
 		if !o.PublishSet || chat != o.PublishChat && chat != o.PublishChannel {
 			continue

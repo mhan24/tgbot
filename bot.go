@@ -11,7 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
+
+const toolCooldown = 3 * time.Second
 
 // Telegram updates, membership decisions and moderation actions run on the event loop.
 type Bot struct {
@@ -58,6 +61,9 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 	if err = validateTurnstile(cfg); err != nil {
 		return nil, err
 	}
+	if err = validateNumericSettings(cfg); err != nil {
+		return nil, err
+	}
 	if api == nil {
 		api = NewTelegram(cfg["TELEGRAM_BOT_TOKEN"])
 	}
@@ -68,7 +74,7 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 	b := &Bot{
 		db: db, cfg: cfg, api: api, group: group, channel: channel,
 		channelURL: channelLink(cfg["TELEGRAM_CHANNEL"]), groupLabel: cfg["TELEGRAM_GROUP"],
-		turnstileURL: cfg["TURNSTILE_URL"], verifySeconds: max(30, min(300, seconds)),
+		turnstileURL: cfg["TURNSTILE_URL"], verifySeconds: seconds,
 		toolLast: make(map[int64]time.Time), failures: make(map[int64]int),
 		maintenanceAt: make(map[string]time.Time), jobs: make(chan completionJob, 64),
 	}
@@ -81,7 +87,7 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 
 func (b *Bot) initStores() error {
 	db := b.db
-	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
+	_, err := db.Exec(metaSchema + `
 CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at INTEGER,actor INTEGER,target INTEGER,action TEXT,detail TEXT);
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);`)
@@ -161,6 +167,14 @@ func (b *Bot) audit(actor, target int64, action, detail string) error {
 	_, err := b.db.Exec("INSERT INTO audit(at,actor,target,action,detail) VALUES(?,?,?,?,?)", time.Now().Unix(), actor, target, action, detail)
 	return err
 }
+
+func commitWithAudit(tx *sql.Tx, actor, target int64, action, detail string) error {
+	if _, err := tx.Exec("INSERT INTO audit(at,actor,target,action,detail) VALUES(unixepoch(),?,?,?,?)", actor, target, action, detail); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (b *Bot) member(chat, uid int64) (M, error) {
 	result, err := b.call("getChatMember", M{"chat_id": chat, "user_id": uid})
 	return obj(result), err
@@ -175,8 +189,11 @@ func (b *Bot) admin(uid int64) (bool, error) {
 	member, err := b.member(b.group, uid)
 	return isAdmin(member), err
 }
-func (b *Bot) subscribed(uid int64) (bool, error) {
-	member, err := b.member(b.channel, uid)
+func (b *Bot) activeMember(chat, uid int64) (bool, error) {
+	member, err := b.member(chat, uid)
+	if telegramErrorIs(err, 400, "user_not_participant") {
+		return false, nil
+	}
 	return active(member), err
 }
 
@@ -236,6 +253,12 @@ func (b *Bot) identify() error {
 		if obj(chat)["type"] != target.kind || flag(obj(chat)["is_direct_messages"]) {
 			return fmt.Errorf("Telegram chat %d must be a %s", target.id, target.kind)
 		}
+		if target.id == b.channel {
+			name := strings.TrimPrefix(b.channelURL, "https://t.me/")
+			if name != "" && !strings.HasPrefix(name, "+") && !telegramChatMatches("getChat", "@"+name, obj(chat)) {
+				return errors.New("TELEGRAM_CHANNEL 的公开用户名与 CHANNEL_ID 对应的频道不一致")
+			}
+		}
 	}
 	channel, err := b.member(b.channel, b.botID)
 	if err != nil {
@@ -267,9 +290,11 @@ func (b *Bot) status() string {
 func (b *Bot) helpText() string {
 	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
 	text += "<b>群抽奖</b>\n/create — 管理员分步设置奖品、报名方式和开奖条件，再填写发布群、发布频道并选择是否置顶。\n/points — 查看发言积分和可用余额\n/winlist — 查看进度或中奖名单\n/cancel — 放弃当前草稿，或发送 /cancel 编号 取消抽奖\n\n"
+	text += "<b>广告检查</b>\n机器人会检查成员简介中的指定推广链接。\n"
 	if b.ads.Enabled() {
-		text += "<b>广告检查</b>\n群消息会自动检查，判定为广告的消息会被删除并警告；累计 3 次警告将被移出本群。\n/whitelist — 广告白名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
+		text += "群消息会自动检查，判定为广告的消息会被删除并警告。累计 3 次警告将被移出本群。\n"
 	}
+	text += "/whitelist — 管理广告检查的豁免名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
 	if b.ai.Enabled() {
 		text += "<b>AI 问答</b>\n群里 @" + html.EscapeString(b.username) + " 直接提问，可附图或引用图片。"
 		if b.ai.SearchEnabled() {
@@ -293,17 +318,29 @@ func (b *Bot) matchesUsername(name string) bool {
 	return false
 }
 
+func forwardedMessage(msg M) bool {
+	return msg["forward_origin"] != nil || msg["forward_date"] != nil || flag(msg["is_automatic_forward"])
+}
+
 func (b *Bot) commandName(message M) (name string, addressedElsewhere bool) {
-	parts := strings.Fields(str(message["text"]))
-	if len(parts) == 0 || !strings.HasPrefix(parts[0], "/") {
+	word := strings.TrimLeftFunc(str(message["text"]), unicode.IsSpace)
+	if !strings.HasPrefix(word, "/") || message["via_bot"] != nil || forwardedMessage(message) {
 		return "", false
 	}
-	name, to, hasBot := strings.Cut(parts[0], "@")
+	if end := strings.IndexFunc(word, unicode.IsSpace); end >= 0 {
+		word = word[:end]
+	}
+	name, to, hasBot := strings.Cut(word, "@")
 	return strings.ToLower(name), hasBot && !b.matchesUsername(to)
 }
 
 func (b *Bot) handle(update M) error {
 	if query := obj(update["callback_query"]); query != nil {
+		if num(obj(obj(query["message"])["chat"])["id"]) == b.group {
+			if err := b.ads.observeProfile(query); err != nil {
+				return err
+			}
+		}
 		data := str(query["data"])
 		if strings.HasPrefix(data, "sign:") {
 			return b.partnerCallback(query)
@@ -356,6 +393,10 @@ func (b *Bot) handle(update M) error {
 	}
 	if msg := obj(update["edited_message"]); msg != nil {
 		if num(obj(msg["chat"])["id"]) == b.group {
+			if err := b.ads.observeProfile(msg); err != nil {
+				return err
+			}
+			b.chatAI.remember(msg, true)
 			return b.ads.Submit(msg)
 		}
 		return nil
@@ -386,6 +427,9 @@ func (b *Bot) message(msg M, private bool) error {
 	name, addressedElsewhere := b.commandName(msg)
 	var keywordDraw lotteryRecord
 	if !private {
+		if err := b.ads.observeProfile(msg); err != nil {
+			return err
+		}
 		var err error
 		if name == "" {
 			keywordDraw, err = b.matchLotteryKeyword(msg)
@@ -394,7 +438,7 @@ func (b *Bot) message(msg M, private bool) error {
 			}
 		}
 		// Plain entries repeat the admin's own words. Rich messages may include links.
-		if keywordDraw.ID == 0 || msg["entities"] != nil || msg["link_preview_options"] != nil || msg["reply_markup"] != nil || msg["via_bot"] != nil {
+		if keywordDraw.ID == 0 || msg["entities"] != nil || msg["link_preview_options"] != nil || msg["reply_markup"] != nil {
 			if err = b.ads.Submit(msg); err != nil {
 				return err
 			}
@@ -402,10 +446,22 @@ func (b *Bot) message(msg M, private bool) error {
 		if msg["sender_chat"] != nil {
 			return nil
 		}
+		var admissionErr error
 		for _, user := range list(msg["new_chat_members"]) {
-			if err := b.verification.Admit(obj(user), "member", b.group, sender, "", 0); err != nil {
-				return err
+			err := b.verification.Admit(obj(user), "member", b.group, sender, "", 0)
+			if err != nil {
+				// A retryable error must keep the whole update pending. A permanent
+				// failure for one member must still let the others reach verification.
+				if !verificationPermanent(err) {
+					return err
+				}
+				if admissionErr == nil {
+					admissionErr = err
+				}
 			}
+		}
+		if admissionErr != nil {
+			return admissionErr
 		}
 		if uid == 0 || flag(sender["is_bot"]) || uid == b.botID {
 			return nil
@@ -449,14 +505,7 @@ func (b *Bot) message(msg M, private bool) error {
 		return b.lotteryCommand(msg, name, strings.Fields(str(msg["text"]))[1:])
 	case "/rate", "/bin":
 		now := time.Now()
-		if len(b.toolLast) > 500 {
-			for k, t := range b.toolLast {
-				if now.Sub(t) >= 3*time.Second {
-					delete(b.toolLast, k)
-				}
-			}
-		}
-		if now.Sub(b.toolLast[uid]) < 3*time.Second {
+		if now.Sub(b.toolLast[uid]) < toolCooldown {
 			return nil
 		}
 		args := strings.Fields(str(msg["text"]))[1:]
@@ -483,7 +532,7 @@ func (b *Bot) message(msg M, private bool) error {
 			if handled, err := b.lotteryPlayMessage(msg, keywordDraw); handled || err != nil {
 				return err
 			}
-			b.chatAI.Remember(msg)
+			b.chatAI.remember(msg, false)
 			if err := b.recordLotteryMessage(msg); err != nil {
 				return err
 			}
@@ -512,6 +561,11 @@ func (b *Bot) dispatch(update M) error {
 	detail := strconv.FormatInt(id, 10)
 	if errors.As(err, &apiErr) {
 		if apiErr.Code == 429 || apiErr.Code == 401 {
+			return err
+		}
+		// An admission lookup can fail before there is any SQLite job to retry.
+		if apiErr.Code >= 500 && (update["chat_join_request"] != nil || update["chat_member"] != nil ||
+			len(list(obj(update["message"])["new_chat_members"])) > 0) {
 			return err
 		}
 		detail += fmt.Sprintf(": %d", apiErr.Code)

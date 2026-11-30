@@ -5,6 +5,43 @@ import (
 	"testing"
 )
 
+func TestClosedLotteryWorkIsRemovedWithoutTouchingOpenDraw(t *testing.T) {
+	f := newLotteryChatTest(t)
+	s := f.b.lotteries
+	closed := activityTestDraw(t, f.b, lotteryOptions{Pin: true, MinMessages: 1}, 2)
+	active := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group, MinMessages: 1}, "")
+	if _, err := s.db.Exec("UPDATE lotteries SET options=json_set(options,'$.Pin',1),card=101 WHERE id=?", active.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordActivity(f.b.group, 7, 110, 100, "有效群发言"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(id int64, want int) {
+		t.Helper()
+		var pins, speakers, balance int
+		if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM lottery_pins WHERE lottery=?),
+			(SELECT count(*) FROM lottery_speakers WHERE lottery=?),
+			(SELECT balance FROM lottery_accounts WHERE chat=? AND uid=7)`, id, id, f.b.group).Scan(&pins, &speakers, &balance); err != nil || pins != want || speakers != want || balance != 1 {
+			t.Fatal(id, pins, speakers, balance, err)
+		}
+	}
+	check(closed.ID, 1)
+	check(active.ID, 1)
+	if _, err := s.Finish(closed.Chat, closed.ID, true, 101); err != nil {
+		t.Fatal(err)
+	}
+	check(closed.ID, 0)
+	check(active.ID, 1)
+	// Old databases can already hold work for previously settled draws.
+	if _, err := s.db.Exec("INSERT INTO lottery_pins(lottery,chat,card) VALUES(?,?,100); INSERT INTO lottery_speakers VALUES(?,7,1)", closed.ID, closed.Chat, closed.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	s = f.b.lotteries
+	check(closed.ID, 0)
+	check(active.ID, 1)
+}
+
 func TestUpgradeExistingDrawAndTickets(t *testing.T) {
 	db, err := openDB(filepath.Join(t.TempDir(), "live.db"), false)
 	if err != nil {

@@ -57,6 +57,10 @@ func TestLotteryAvatarLookupErrors(t *testing.T) {
 	}{
 		{400, "Bad Request: user not found", true},
 		{400, "User not found", true},
+		{400, "Bad Request: USER_ID_INVALID", true},
+		{400, "Bad Request: INPUT_USER_DEACTIVATED", true},
+		{400, "Bad Request: MAX_ID_INVALID", false},
+		{400, "Bad Request: USER_NOT_PARTICIPANT", false},
 		{403, "Forbidden: user is deactivated", true},
 		{403, "Forbidden: bot was blocked by the user", false},
 		{400, "Bad Request: chat not found", false},

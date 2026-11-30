@@ -50,6 +50,7 @@ func TestLotteryWizardPublishesAndPinsSelectedCards(t *testing.T) {
 			m["text"] = text
 		} else {
 			m["photo"] = []M{{"file_id": "photo"}}
+			m["via_bot"] = M{"id": 99, "is_bot": true}
 		}
 		f.route(M{"message": m})
 	}
@@ -78,6 +79,11 @@ func TestLotteryWizardPublishesAndPinsSelectedCards(t *testing.T) {
 	a.canPin = true
 	expectDenied("置顶报名卡", "编辑消息", "pubpin")
 	a.canEdit = true
+	f.wizardChoose(1, "不置顶")
+	f.wizardChoose(1, "修改发布地址和置顶")
+	f.command(1, 1, "https://t.me/shopgroup")
+	forward("/cancel")
+	expectStep("pubpin")
 	f.wizardChoose(1, "不置顶")
 	f.wizardChoose(1, "修改发布地址和置顶")
 	f.command(1, 1, "https://t.me/shopgroup")

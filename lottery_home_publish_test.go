@@ -2,10 +2,71 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPublishedCardsRefreshLinksAfterRestart(t *testing.T) {
+	f := newLotteryChatTest(t)
+	api := makeTargetOwnerMock(f)
+	api.owned[api.channel] = true
+	bind := func() {
+		t.Helper()
+		if _, err := f.b.bindPollingIdentity(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind()
+	r := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group, PublishChannel: api.channel, RequireChannel: true, MinInvites: 1}, "")
+	pending := makePartnerLottery(t, f, []int64{api.group}, 910, "")
+	signingLink := "https://t.me/renamedbot?start=sign_" + f.partnerToken(pending.ID, api.group)
+	f.tick()
+	f.tick()
+	restart := func() {
+		t.Helper()
+		f.start()
+		f.b.api, f.b.username = api, "renamedbot"
+		f.b.cfg["TELEGRAM_CHANNEL"] = "@newchannel"
+		if err := saveSettings(f.b.db, f.b.cfg, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		f.b.channelURL = channelLink(f.b.cfg["TELEGRAM_CHANNEL"])
+		bind()
+		f.tick()
+	}
+	for attempt := range 2 {
+		before := map[int64]int{f.b.group: len(api.edits[f.b.group]), api.channel: len(api.edits[api.channel])}
+		notices := len(api.edits[pending.SourceChat])
+		restart()
+		var refreshed int
+		for _, edit := range api.edits[pending.SourceChat][notices:] {
+			if strings.Contains(str(edit["text"]), signingLink) {
+				refreshed++
+			}
+		}
+		if refreshed != 1-attempt {
+			t.Fatalf("restart %d refreshed the pending signing link %d times", attempt, refreshed)
+		}
+		for chat, n := range before {
+			edits := api.edits[chat][n:]
+			if attempt == 1 {
+				if len(edits) != 0 {
+					t.Fatalf("unchanged configuration edited chat %d", chat)
+				}
+				continue
+			}
+			if len(edits) != 1 || len(api.posts[chat]) != 1 {
+				t.Fatalf("chat %d: got %d edits and %d cards", chat, len(edits), len(api.posts[chat]))
+			}
+			buttons := fmt.Sprint(edits[0]["reply_markup"])
+			if !strings.Contains(buttons, "https://t.me/newchannel") || !strings.Contains(buttons, fmt.Sprintf("https://t.me/renamedbot?start=getref_%d", r.ID)) {
+				t.Fatal(chat, buttons)
+			}
+		}
+	}
+}
 
 func TestExplicitHomeChecksBotAtConfirmation(t *testing.T) {
 	f := newLotteryChatTest(t)
@@ -111,6 +172,7 @@ func TestTimedDrawStartsWithFirstPublishedCard(t *testing.T) {
 type limitedCardAPI struct {
 	Telegram
 	chat     int64
+	failure  *APIError
 	limited  bool
 	attempts int
 }
@@ -119,10 +181,64 @@ func (a *limitedCardAPI) Call(method string, p M) (any, error) {
 	if method == "sendMessage" && num(p["chat_id"]) == a.chat {
 		a.attempts++
 		if a.limited {
+			if a.failure != nil {
+				return nil, a.failure
+			}
 			return nil, &APIError{Method: method, Code: 429, RetryAfter: 900}
 		}
 	}
 	return a.Telegram.Call(method, p)
+}
+
+func TestUnavailableLotteryDestinationDoesNotDelayOtherDraws(t *testing.T) {
+	for _, tc := range []struct {
+		first       bool
+		code        int
+		description string
+	}{
+		{true, 403, "Forbidden: bot was kicked"}, {false, 403, "Forbidden: bot was kicked"},
+		{true, 400, "Bad Request: chat not found"}, {false, 400, "Bad Request: chat not found"},
+	} {
+		t.Run(fmt.Sprintf("primary=%t/code=%d", tc.first, tc.code), func(t *testing.T) {
+			f := newLotteryChatTest(t)
+			owner := makeTargetOwnerMock(f)
+			owner.owned[owner.channel] = true
+			other := f.targetDraw(900, lotteryOptions{PublishSet: true, PublishChat: f.b.group}, "")
+			f.tick()
+			opts := lotteryOptions{PublishSet: true, PublishChannel: owner.channel}
+			if !tc.first {
+				opts.PublishChat = f.b.group
+			}
+			r := f.targetDraw(910, opts, "")
+			api := &limitedCardAPI{Telegram: owner, chat: owner.channel, limited: true,
+				failure: &APIError{Method: "sendMessage", Code: tc.code, Description: tc.description}}
+			f.b.api = api
+			f.tick()
+			var retryAt int64
+			if err := f.b.db.QueryRow("SELECT retry_at FROM lottery_card_limits WHERE chat=?", owner.channel).Scan(&retryAt); err != nil || retryAt < time.Now().Unix()+295 {
+				t.Fatal("lost destination permission backoff", retryAt, err)
+			}
+			f.start()
+			f.b.api = api
+			if _, err := f.b.db.Exec("UPDATE lotteries SET deadline=1 WHERE id=?", other.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.tick()
+			var announcement int64
+			if err := f.b.db.QueryRow("SELECT message FROM lottery_announcements WHERE lottery=? AND chat=?", other.ID, f.b.group).Scan(&announcement); err != nil || announcement <= 0 || api.attempts != 1 {
+				t.Fatal("unrelated draw missed its announcement or forbidden room was retried", announcement, api.attempts, err)
+			}
+			api.limited = false
+			if _, err := f.b.db.Exec("UPDATE lottery_card_limits SET retry_at=0; UPDATE lottery_partners SET retry_at=0"); err != nil {
+				t.Fatal(err)
+			}
+			f.tick()
+			var card int64
+			if err := f.b.db.QueryRow("SELECT card FROM lottery_partners WHERE lottery=? AND chat=?", r.ID, owner.channel).Scan(&card); err != nil || card <= 0 || api.attempts != 2 {
+				t.Fatal("publication did not resume after permission was restored", card, api.attempts, err)
+			}
+		})
+	}
 }
 
 func TestFirstCardFloodWaitPersistsAndOtherDrawFinishes(t *testing.T) {

@@ -2,22 +2,28 @@
 
 管理一个 Telegram 主群的机器人，支持入群验证、群抽奖、广告审核和 AI 问答。管理员创建抽奖时可以填写发布群和频道的地址，并选择是否在每处置顶报名卡。
 
-申请入群时，机器人会私聊发送验证卡。直接进群的成员会先被禁言，再通过群里的卡片进入私聊。成员关注关联频道后，从私聊卡片打开验证页，答对一道加减法题并通过 Cloudflare Turnstile，机器人就会批准申请或恢复发言。答错可以重试，验证超时后可以重新申请。
+申请入群时，机器人会私聊发送验证卡。直接进群的成员会先被禁言，再通过群里的卡片进入私聊。成员关注关联频道后，从私聊卡片打开验证页，答对一道加减法题并通过 Cloudflare Turnstile，机器人就会批准申请或结束验证禁言。此前已有的群内发言限制按原权限和期限恢复。收到有效验证卡后开始倒计时。答错可以重试，超时可以重新申请。提交后若连接中断，点「重新查询」可查看这次验证的结果。
 
 机器人使用 Go 编写，通过长轮询接收 Telegram 更新。Docker 镜像中包含编译好的程序和 HTTPS 根证书。机器人配置保存在 SQLite 的 `settings` 表中，与验证进度、广告警告和操作记录共用一个数据库。
 
-## 用 Docker Compose 部署
+## 在本机用 Docker 构建
 
-在本地构建镜像，服务器用 Docker Compose 运行镜像。构建机需要 Docker 和 Buildx。服务器需要 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本，以及验证页使用的公网 HTTPS 域名。
-
-在本地项目目录运行以下命令。`bot-host` 是服务器的 SSH 别名示例。这里以 ARM64 服务器为例，x86-64 服务器请把目标平台改为 `linux/amd64`。
+在项目目录中用本机的 Docker 和 Buildx 构建。构建阶段先运行带竞态检测的测试，再编译机器人并生成运行镜像。以下命令适用于 ARM64 服务器，x86-64 服务器请把平台改为 `linux/amd64`。
 
 ```sh
 docker buildx build --platform linux/arm64 --load -t tgbot-bot:latest .
-docker image save tgbot-bot:latest | ssh bot-host docker image load
+docker run --rm --network none tgbot-bot:latest --help
 ```
 
-将仓库中的 `compose.yaml` 放入服务器部署目录。接下来的命令都在该目录执行。
+## 用 Docker Compose 部署
+
+需要部署时，先在本机导出已测试的镜像。
+
+```sh
+docker image save -o tgbot-bot.tar tgbot-bot:latest
+```
+
+将 `tgbot-bot.tar` 和 `compose.yaml` 传到服务器部署目录，保留服务器已有的 `compose.override.yaml`。在该目录运行 `docker image load -i tgbot-bot.tar`，载入成功后可删除归档文件。服务器需要 Docker Engine 25 或更高版本、Docker Compose 2.20.2 或更高版本，以及验证页使用的公网 HTTPS 域名。
 
 1. **准备 Telegram 和 Turnstile。** 从 BotFather 获取机器人 token，将机器人设为关联频道和目标超级群的管理员，在群内授予删除消息、限制成员和邀请用户的权限。记下两个不同的负数 ID。在 Cloudflare Turnstile 的 Managed 小组件中添加验证页域名，取得 Site Key 和 Secret Key。
 
@@ -40,11 +46,11 @@ docker image save tgbot-bot:latest | ssh bot-host docker image load
 
    如果反向代理也在容器里，可在 `compose.override.yaml` 中用 `ports: !override` 把宿主机的绑定地址改为代理可达的私有网桥地址，该语法需要 Compose 2.24.4 或更高版本。根据主机需要，也可在此文件里调整 `services.bot.user` 和数据卷的宿主路径，容器内挂载点保持 `/var/lib/tgbot`。若站点限制 iframe 嵌入，请允许 Telegram 网页版打开验证页。
 
-4. **检查并启动。** 此检查以只读方式打开 SQLite。核对机器人、群和频道，确认显示 `webhook=-`，再启动服务。同一个 token 只运行一个长轮询实例。
+4. **检查并启动。** `--check` 以只读方式检查 SQLite 文件、外键引用和验证表结构，通过后再连接 Telegram。如果关注按钮使用公开用户名，检查会确认它属于 `CHANNEL_ID` 指定的频道。使用私有邀请链接时，请手动打开核对目标。核对输出里的机器人、群和频道，确认显示 `webhook=-`，再启动服务。同一个 token 只运行一个长轮询实例。若已有实例占用同一数据目录，新实例会退出并提示原因。
 
    ```sh
    docker compose run --rm bot --check
-   docker compose up -d
+   docker compose up -d --no-build --pull never --wait
    docker compose ps
    ```
 
@@ -63,14 +69,14 @@ docker compose restart bot
 
 | 功能 | 配置项 |
 | --- | --- |
-| 验证卡 | `VERIFY_SECONDS` 控制验证时限，默认 240 秒。`TELEGRAM_GROUP` 设置群显示名称，`TELEGRAM_CHANNEL` 设置关注频道链接。 |
-| AI 问答 | `AI_API_KEY`、`AI_API_BASE`、`AI_MODEL` 设置密钥、接口地址和模型，`AI_TIMEOUT` 设置超时秒数，`AI_PROMPT`、`AI_THINKING_STICKER` 可自定义提示词和等待贴纸。 |
+| 验证卡 | `VERIFY_SECONDS` 控制验证时限，可填 30 至 300 秒，默认 240 秒。`TELEGRAM_GROUP` 设置群显示名称，`TELEGRAM_CHANNEL` 设置关注频道链接。 |
+| AI 问答 | `AI_API_KEY`、`AI_API_BASE`、`AI_MODEL` 设置密钥、接口地址和模型。`AI_TIMEOUT` 可填 10 至 180 秒，默认 60 秒。`AI_PROMPT`、`AI_THINKING_STICKER` 可自定义提示词和等待贴纸。 |
 | 联网搜索 | `EXA_API_KEY` 启用 Exa 搜索。 |
-| 广告审核 | `TYPESAFE_API_KEY` 启用 TypeSafe 判断，`TYPESAFE_MODEL` 选择模型，`AD_THRESHOLD` 控制广告判定阈值。 |
+| 广告审核 | `TYPESAFE_API_KEY` 启用 TypeSafe 判断，`TYPESAFE_MODEL` 选择模型。`AD_THRESHOLD` 控制广告判定阈值，可填 0.5 至 0.99，默认 0.95。 |
 
 启用 AI 后，回答模型会收到提问、主动引用的消息，以及当前话题最近的相关发言。联网搜索只使用提问和主动引用的文字。启用广告审核后，TypeSafe 会处理待审核的昵称、可见简介、消息文字和链接。
 
-更新时在本地重新构建并传送镜像，按需同步新版 `compose.yaml`，然后在服务器运行 `docker compose run --rm bot --check` 和 `docker compose up -d --wait`。如果已有数据库的 `verification` 表还含有 `question`、`answer`、`options`、`attempts` 四列，须先停机，在 SQLite 中删除这四列。其余列保存验证进度和重试状态。
+更新时重复本机构建、导出和服务器载入步骤。沿用现有 SQLite 挂载，在服务器执行第 4 步，等待新容器通过健康检查。若旧库的 `verification` 表还含有 `question`、`answer`、`options`、`attempts` 四列，须先停机，在 SQLite 中删除这四列。其余列保存验证进度和重试状态。
 
 ## 群内使用
 
@@ -85,7 +91,11 @@ docker compose restart bot
 
 在群话题内发送查询命令，机器人会把结果发回同一话题。填写抽奖草稿时，发给其他机器人的命令不会被当作奖品或报名口令。
 
-入群时，机器人的固定规则会检查可见简介中的 `t.me/sooo?start=a_数字` 推广链接。命中后会拒绝入群申请，或移出已进群的新成员。配置 `TYPESAFE_API_KEY` 后，还会检查昵称、简介和群消息中的广告。群消息被判为广告后会被删除，发送者累计三次警告后会被移出群。
+机器人会检查入群申请和新成员的可见简介。精确命中 `t.me/sooo?start=a_数字` 推广链接时，会在主群永久封禁该账号，直至管理员手动解封。群主、管理员和广告白名单成员豁免。此规则无需配置 AI 密钥。
+
+首次启动新版时，机器人会把 SQLite 中已知的主群成员加入待查队列。之后，成员发言、编辑消息或点击主群里的机器人按钮，也会排队检查简介。检查完成后，24 小时内的重复互动会跳过。Telegram Bot API 按用户 ID 查询成员，没有列出全群成员的接口。一直没有出现在记录里的成员，需等机器人收到他们的互动才能检查。[Telegram 成员查询说明](https://core.telegram.org/bots/api#getchatmember)
+
+配置 `TYPESAFE_API_KEY` 后，还会检查昵称、简介和群消息中的其他广告。`--check` 输出的 `adcheck` 表示是否开启这项 AI 审核。群消息被判为广告后会被删除，发送者累计三次警告后会被移出群。
 
 启用广告审核时，待审消息暂存在 SQLite，机器人重启后会继续处理。新消息的待审内容最多保留到消息发出后 48 小时。消息被编辑后按最新内容审核。警告和移出通知遇到限流时会排队补发。
 
@@ -108,6 +118,8 @@ docker compose restart bot
 | 查看发言积分 | `/points` 显示自己的累计积分和当前可用余额 |
 | 取消抽奖 | 管理员发送 `/cancel 7` 取消等待签署或尚未达到开奖条件的活动 |
 
+跨聊天或跨话题回复抽奖卡时，请写明编号，例如 `/winlist 7` 或 `/cancel 7`。
+
 **发言、积分与邀请。** 管理员可以同时要求关注主群关联频道、在本次活动期间发言达到指定次数、历史累计积分达到门槛，以及成功邀请指定人数。这些条件在报名时检查。有效发言从功能上线后开始记录，每条积 1 分，同一成员每 30 秒最多计一次。命令、报名口令、转发、编辑和机器人消息不计。连续重复相同内容在 24 小时内只计一次。累计积分用于判断报名资格，可用积分用于加权。
 
 启用邀请条件后，成员点卡片上的「获取我的邀请链接」，将个人链接分享给好友。好友从链接申请加入主群、通过验证并实际入群后，计为一次有效邀请。已知老成员退群重进、邀请自己以及重复入群都不会增加邀请数。邀请记录基于机器人收到的 Telegram 事件。
@@ -118,7 +130,7 @@ docker compose restart bot
 
 **多方会签。** 如果你在所填的群或频道没有管理员身份，确认后会生成对应的会签链接。要增加更多合作方，可在预览点「联合发布」，填入最多 5 个额外的群或频道。将各自的链接交给对应管理员，对方私聊核对奖品、规则和置顶选择后签署。需要会签的活动在全部同意后发布。定时抽奖从首张报名卡成功发布时开始计时，任一方拒绝或 7 天内未签齐会取消。
 
-各处报名卡共用报名名单和开奖结果。按钮报名可直接在任一发布位置操作，口令报名要在发出报名卡的群内发送口令。报名者须为主群成员，发言和邀请也在主群统计。
+各处报名卡共用报名名单和开奖结果。按钮报名可直接在任一发布位置操作，口令报名要在发出报名卡的群内发送口令。报名卡换卡后，仍在进行的活动会按消息发出时该群使用的卡号处理积压的口令和加权回复。报名者须为主群成员，发言和邀请也在主群统计。
 
 **开奖提醒。** 开奖后，机器人会在发过报名卡的群和频道各发一条新消息，列出中奖者和对应奖品。无人中奖时也会公布结果。原报名卡会同步更新，成员还可以私聊机器人发送 `/winlist 编号` 查询。手机是否弹出通知取决于成员的 Telegram 和设备设置。
 
@@ -126,10 +138,10 @@ docker compose restart bot
 
 ## 本地开发与测试
 
-本地构建和测试需要 Go 1.27.4 或更高版本及 C 编译器（SQLite 驱动使用 CGO）。测试使用临时 SQLite 库和模拟的上游响应。
+使用 Docker 可以单独运行测试阶段。测试使用临时 SQLite 库和模拟的 Telegram 等上游服务。
 
 ```sh
-go test -race ./...
+docker buildx build --target test --output=type=cacheonly .
 ```
 
-如需前台调试，为开发用机器人准备独立的数据目录，完成首次配置后运行 `docker compose up bot`。
+本机已安装 Go 1.27.4 或更高版本和 C 编译器时，也可以直接运行 `go test -race ./...`。如需前台调试，为开发用机器人准备独立的数据目录，完成首次配置后运行 `docker compose up bot`。

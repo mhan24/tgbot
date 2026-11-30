@@ -12,12 +12,12 @@ import (
 // publication boundary against the actual card in the chat that received the text.
 func (s *lotteryStore) messageBoostDraws(group, chat, user, message, reply, now int64) ([]int64, error) {
 	return s.ids(`WITH visible AS (
-		SELECT id,`+lotteryLocalCardSQL+` AS source_card
+		SELECT id,`+lotteryMessageCardSQL+` AS source_card
 		FROM lotteries WHERE chat=? AND `+activityOpen+` AND json_extract(options,'$.PointCost')>0
 	)
 	SELECT id FROM visible WHERE source_card>0 AND source_card<? AND (?=0 OR source_card=?)
 	AND (?!=0 OR EXISTS(SELECT 1 FROM lottery_entries WHERE lottery=visible.id AND uid=?))
-	LIMIT 2`, chat, chat, group, now, message, reply, reply, reply, user)
+	LIMIT 2`, chat, message, chat, chat, group, now, message, reply, reply, reply, user)
 }
 
 func (b *Bot) lotteryBoostMessage(msg M, keywordMatched bool) (bool, error) {
@@ -62,11 +62,11 @@ func (b *Bot) lotteryBoostMessage(msg M, keywordMatched bool) (bool, error) {
 	if err != nil || pending {
 		return true, err
 	}
-	member, err := b.member(b.group, uid)
+	present, err := b.activeMember(b.group, uid)
 	if err != nil {
 		return true, err
 	}
-	if !active(member) {
+	if !present {
 		return true, nil
 	}
 	if len(draws) > 1 {

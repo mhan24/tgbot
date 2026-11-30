@@ -1,5 +1,8 @@
 package main
 
+// Zero is pending. An accepted scheduled message has no usable Telegram ID yet.
+const scheduledAnnouncement int64 = -1
+
 // Enqueue on settlement so upgrading the schema never broadcasts past results.
 // A full result card sent after settlement is already a new message in its room.
 const lotteryAnnouncementSchema = `
@@ -64,7 +67,7 @@ func (s *lotteryStore) claimAnnouncement(group, now int64) (lotteryAnnouncement,
 func (s *lotteryStore) finishAnnouncement(a lotteryAnnouncement, messageID, retryAt int64) error {
 	// Keep the first successful receipt; only the current lease may schedule a retry.
 	_, err := s.db.Exec(`UPDATE lottery_announcements SET message=?,retry_at=?
-		WHERE lottery=? AND chat=? AND message=0 AND (retry_at=? OR ?>0)`,
+		WHERE lottery=? AND chat=? AND message=0 AND (retry_at=? OR ?!=0)`,
 		messageID, retryAt, a.Lottery, a.Chat, a.leaseUntil, messageID)
 	return err
 }
