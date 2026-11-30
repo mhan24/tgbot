@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"strings"
 	"time"
 )
 
@@ -31,20 +30,8 @@ func (b *Bot) lotteryUserHasAvatar(ctx context.Context, uid int64) (bool, error)
 	params := M{"user_id": uid, "limit": 1}
 	result, err := b.callContext(ctx, method, params)
 	if err != nil {
-		var api *APIError
-		if errors.As(err, &api) {
-			reason := strings.ToLower(strings.TrimSpace(api.Description))
-			switch api.Code {
-			case 400:
-				reason = strings.TrimPrefix(reason, "bad request: ")
-				if reason == "user not found" || reason == "user is deactivated" {
-					return false, nil
-				}
-			case 403:
-				if strings.TrimPrefix(reason, "forbidden: ") == "user is deactivated" {
-					return false, nil
-				}
-			}
+		if telegramUserUnavailable(err) {
+			return false, nil
 		}
 		return false, err
 	}

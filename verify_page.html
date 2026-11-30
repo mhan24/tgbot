@@ -94,9 +94,10 @@ document.addEventListener('DOMContentLoaded', () => {
     message.textContent = text;
     message.dataset.error = String(error);
   }
-  function update() { submit.disabled = busy || !token || !answer.validity.valid; }
+  function update() { submit.disabled = busy || !token; }
   function finish(title, text) {
     form.hidden = submit.hidden = again.hidden = true;
+    if (widgetId !== undefined) window.turnstile.remove(widgetId);
     el('title').textContent = title;
     el('intro').hidden = true;
     status(text);
@@ -105,7 +106,6 @@ document.addEventListener('DOMContentLoaded', () => {
   again.addEventListener('click', () => location.reload());
   el('close').addEventListener('click', () => app.close());
   answer.addEventListener('input', () => {
-    update();
     answer.removeAttribute('aria-invalid');
     answer.setAttribute('aria-describedby', 'question');
   });
@@ -117,16 +117,25 @@ document.addEventListener('DOMContentLoaded', () => {
     const script = document.createElement('script');
     script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
     function unavailable() {
+      if (form.hidden) return;
       token = ''; update(); status('人机验证暂时不可用，请重试。', true); again.hidden = false;
     }
     script.onerror = unavailable;
     script.onload = () => {
-      widgetId = window.turnstile.render(widget, {
-        sitekey: widget.dataset.sitekey, action: 'group_join', cData: challenge,
-        size: widget.clientWidth < 300 ? 'compact' : 'flexible',
-        callback(value) { token = value; again.hidden = true; update(); },
-        'expired-callback'() { token = ''; update(); },
-        'error-callback': unavailable
+      if (!window.turnstile?.ready) { unavailable(); return; }
+      window.turnstile.ready(() => {
+        try {
+          widgetId = window.turnstile.render(widget, {
+            sitekey: widget.dataset.sitekey, action: 'group_join', cData: challenge,
+            size: widget.clientWidth < 300 ? 'compact' : 'flexible',
+            callback(value) {
+              if (!again.hidden) status('');
+              token = value; again.hidden = true; update();
+            },
+            'expired-callback'() { token = ''; update(); },
+            'error-callback': unavailable
+          });
+        } catch { unavailable(); }
       });
     };
     document.head.append(script);
@@ -139,6 +148,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const response = await post({answer: answer.value.trim(), token});
       const data = await response.json();
+      if (!data.message) throw new Error();
       if (response.ok) { finish('验证已完成', data.message); return; }
       if (response.status === 410 || response.status === 401) { finish('验证已失效', data.message); return; }
       status(data.message, true);
@@ -149,7 +159,11 @@ document.addEventListener('DOMContentLoaded', () => {
         answer.focus(); answer.select();
       }
     } catch {
-      status('连接失败，请重新提交。', true);
+      form.hidden = submit.hidden = true;
+      window.turnstile.remove(widgetId);
+      status('暂时无法取得验证结果。请重新查询，查看是否已通过。', true);
+      again.textContent = '重新查询';
+      again.hidden = false;
     } finally {
       busy = false; token = ''; answer.readOnly = false; update();
       if (!form.hidden) window.turnstile.reset(widgetId);
@@ -164,10 +178,12 @@ document.addEventListener('DOMContentLoaded', () => {
       const response = await post({operation: 'question'});
       const data = await response.json();
       if (!response.ok) {
-        if (response.status === 401 || response.status === 410) finish('验证已失效', data.message);
+        if ([400, 401, 410].includes(response.status)) finish('验证已失效', data.message);
         else { status(data.message, true); again.hidden = false; }
         return;
       }
+      if (data.message) { finish('验证已完成', data.message); return; }
+      if (!data.question) throw new Error();
       el('question').textContent = data.question;
       form.hidden = submit.hidden = false;
       status('');

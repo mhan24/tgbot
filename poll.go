@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"time"
@@ -57,12 +58,20 @@ func (b *Bot) maintenance() {
 	}{
 		{"verification", time.Second, b.verification.Tick}, {"ads", time.Second, b.ads.Drain},
 		{"lottery", 5 * time.Second, b.lotteryTick},
+		{"user_cooldowns", questionCooldown, func() error {
+			maps.DeleteFunc(b.toolLast, func(_ int64, last time.Time) bool { return now.Sub(last) >= toolCooldown })
+			b.chatAI.mu.Lock()
+			defer b.chatAI.mu.Unlock()
+			maps.DeleteFunc(b.chatAI.last, func(_ int64, last time.Time) bool { return now.Sub(last) >= questionCooldown })
+			return nil
+		}},
 		{"processed", 10 * time.Minute, func() error {
 			_, err := b.db.Exec("DELETE FROM processed WHERE id <= (SELECT max(id)-5000 FROM processed)")
 			return err
 		}},
 		{"audit", time.Hour, func() error {
-			_, err := b.db.Exec("DELETE FROM audit WHERE at < ?", now.AddDate(0, 0, -30).Unix())
+			cutoff := now.AddDate(0, 0, -30).Unix()
+			_, err := b.db.Exec("DELETE FROM audit WHERE at < ?; DELETE FROM ad_warned_messages WHERE at < ?", cutoff, cutoff)
 			return err
 		}},
 		{"bin_cache", 24 * time.Hour, b.bin.Prune},
@@ -152,17 +161,11 @@ func (b *Bot) pollCursor(now int64) (offset, updated int64, err error) {
 // A single outstanding getUpdates call leaves the event loop free to process web
 // completions and retries. Telegram sees the next offset only after SQLite commits.
 func (b *Bot) poll(ctx context.Context) error {
-	if b.botID <= 0 {
-		return errors.New("missing Telegram bot identity")
-	}
-	if _, err := b.db.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?),('managed_bot',?)", time.Now().Unix(), b.group, b.botID); err != nil {
+	started, err := b.bindPollingIdentity()
+	if err != nil {
 		return err
 	}
-	if err := checkDatabaseOwner(b.db, b.group, b.botID); err != nil {
-		return err
-	}
-	var started int64
-	if err := b.db.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
+	if err := seedMemberProfiles(b); err != nil {
 		return err
 	}
 	offset, updated, err := b.pollCursor(time.Now().Unix())
@@ -247,7 +250,7 @@ func (b *Bot) run(ctx context.Context) error {
 		return err
 	}
 	defer b.ads.Close()
-	handler, err := newTurnstileHandler(b.cfg, b.submitCompletion)
+	handler, err := newTurnstileHandler(b.cfg, b.verification, b.submitCompletion)
 	if err != nil {
 		return err
 	}

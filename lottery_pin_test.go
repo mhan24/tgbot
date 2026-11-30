@@ -4,26 +4,33 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type pinTelegram struct {
 	Telegram
-	kind     string
-	member   M
-	failChat int64
-	fail     error
-	pins     []M
-	notices  []M
+	kind                       string
+	member                     M
+	chatLookups, memberLookups int
+	failChat                   int64
+	fail                       error
+	pinDelay                   time.Duration
+	pins                       []M
+	notices                    []M
 }
 
 func (a *pinTelegram) Call(method string, p M) (any, error) {
 	switch method {
 	case "getChat":
+		a.chatLookups++
 		return M{"id": num(p["chat_id"]), "type": a.kind}, nil
 	case "getChatMember":
+		a.memberLookups++
 		return a.member, nil
 	case "pinChatMessage":
 		a.pins = append(a.pins, p)
+		time.Sleep(a.pinDelay)
 		if num(p["chat_id"]) == a.failChat && a.fail != nil {
 			return nil, a.fail
 		}
@@ -53,6 +60,30 @@ func TestLotteryPinRights(t *testing.T) {
 		a.kind, a.member = tc.kind, tc.member
 		if err := f.b.validateLotteryPin(-10030); (err == nil) != tc.want {
 			t.Fatalf("%s %v: %v", tc.kind, tc.member, err)
+		}
+	}
+}
+
+func TestPublicationChecksPinWithPostingRights(t *testing.T) {
+	f := newLotteryChatTest(t)
+	const channel = -10030
+	for _, tc := range []struct{ post, edit, approved bool }{
+		{true, true, true}, {true, false, false}, {false, true, false},
+	} {
+		a := &pinTelegram{Telegram: f.api, kind: "channel", member: M{
+			"status": "administrator", "can_post_messages": tc.post, "can_edit_messages": tc.edit,
+		}}
+		f.b.api = a
+		approvals, err := f.b.publicationApprovals(lotteryOptions{PublishSet: true, PublishChannel: channel, Pin: true}, 1)
+		if (err == nil) != tc.approved || approvals[channel] != tc.approved {
+			t.Fatalf("post %v edit %v: %v, %v", tc.post, tc.edit, approvals, err)
+		}
+		wantMembers := 1
+		if tc.approved {
+			wantMembers++ // The signing administrator is checked separately.
+		}
+		if a.chatLookups != 1 || a.memberLookups != wantMembers {
+			t.Fatalf("post %v edit %v: getChat %d, getChatMember %d", tc.post, tc.edit, a.chatLookups, a.memberLookups)
 		}
 	}
 }
@@ -186,4 +217,27 @@ func TestLotteryPinRecreatesDeletedCard(t *testing.T) {
 	if err != nil || len(a.pins) != 2 || num(a.pins[1]["message_id"]) != r.Card || r.Card == first {
 		t.Fatal(r, err, a.pins)
 	}
+}
+
+func TestLotteryPinBatchRespectsRegistrationDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newLotteryChatTest(t)
+		a := &pinTelegram{Telegram: f.api, pinDelay: 2 * time.Second, failChat: f.b.group, fail: &APIError{Code: 403}}
+		f.b.api = a
+		for source := int64(1); source <= 2; source++ {
+			r, err := f.b.lotteries.Create(f.b.group, 1, source, "月卡", 1, time.Now().Unix()+1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.b.db.Exec(`UPDATE lotteries SET options='{"Pin":true}',card=? WHERE id=?`, source+10, r.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.b.syncLotteryPins(); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.pins) != 1 || len(a.notices) != 0 {
+			t.Fatalf("pin attempts=%d, notices=%d", len(a.pins), len(a.notices))
+		}
+	})
 }

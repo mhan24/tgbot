@@ -54,6 +54,10 @@ func (b *Bot) validateLotteryPin(chat int64) error {
 	if err != nil {
 		return fmt.Errorf("暂时无法核对机器人在 %d 的管理员权限，请重试。", chat)
 	}
+	return lotteryPinPermission(chat, kind, member)
+}
+
+func lotteryPinPermission(chat int64, kind string, member M) error {
 	if member["status"] == "creator" {
 		return nil
 	}
@@ -69,8 +73,8 @@ func (b *Bot) validateLotteryPin(chat int64) error {
 
 func (b *Bot) syncLotteryPins() error {
 	const batch = 8
-	now := time.Now().Unix()
 	for range batch {
+		now := time.Now().Unix()
 		var lottery, chat, card int64
 		err := b.db.QueryRow(`UPDATE lottery_pins SET retry_at=? WHERE rowid=(
 			SELECT p.rowid FROM lottery_pins p WHERE p.pinned=0 AND p.retry_at<=?
@@ -122,15 +126,17 @@ func (b *Bot) syncLotteryPins() error {
 		}
 	}
 	for range batch {
+		now := time.Now().Unix()
 		var lottery, chat, card, origin, source int64
 		var problem string
 		err := b.db.QueryRow(`UPDATE lottery_pins SET report_at=? WHERE rowid=(
-			SELECT p.rowid FROM lottery_pins p JOIN lotteries l ON l.id=p.lottery
-			WHERE l.chat=? AND l.state='open' AND p.problem!=p.reported AND p.report_at<=?
+			SELECT p.rowid FROM lottery_pins p
+			JOIN (SELECT id,source_chat FROM lotteries WHERE chat=? AND `+activityOpen+`) l ON l.id=p.lottery
+			WHERE p.problem!=p.reported AND p.report_at<=?
 			AND NOT EXISTS (SELECT 1 FROM lottery_card_limits WHERE chat=l.source_chat AND retry_at>unixepoch())
 			ORDER BY p.report_at,p.rowid LIMIT 1)
 			RETURNING lottery,chat,card,problem,(SELECT source_chat FROM lotteries WHERE id=lottery_pins.lottery),
-			(SELECT source FROM lotteries WHERE id=lottery_pins.lottery)`, now+60, b.group, now).Scan(&lottery, &chat, &card, &problem, &origin, &source)
+			(SELECT source FROM lotteries WHERE id=lottery_pins.lottery)`, now+60, b.group, now, now).Scan(&lottery, &chat, &card, &problem, &origin, &source)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}

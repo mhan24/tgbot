@@ -1,12 +1,82 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestDelayedMessagesUseCardPublishedWhenSent(t *testing.T) {
+	f := newLotteryChatTest(t)
+	b := f.b
+	const partner = -7777
+	const keyword = "奖券"
+	now := time.Now().Unix()
+	r := activityTestDraw(t, b, lotteryOptions{PointCost: 1, MinMessages: 1, CommentTarget: 3}, 0)
+	if _, err := b.db.Exec(`UPDATE lotteries SET keyword=? WHERE id=?;
+		INSERT INTO lottery_partners(lottery,chat,token,decision,card) VALUES(?,?,'signed','yes',40);
+		UPDATE lottery_partners SET card=80 WHERE lottery=? AND chat=?`, keyword, r.ID, r.ID, partner, r.ID, partner); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.lotteries.ReplaceCard(r.Chat, r.ID, 100, 150, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.lotteries.ReplaceCard(r.Chat, r.ID, 150, 200, now); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	s := f.b.lotteries
+	for _, tc := range []struct {
+		chat, message, reply int64
+		keywordOK, boostOK   bool
+	}{
+		{r.Chat, 99, 100, false, false}, {r.Chat, 105, 100, true, true},
+		{r.Chat, 155, 150, true, true}, {r.Chat, 205, 100, true, false},
+		{partner, 38, 40, false, false}, {partner, 60, 40, true, true},
+		{partner, 85, 80, true, true}, {-9999, 110, 100, false, false},
+	} {
+		got, err := s.ByKeyword(r.Chat, tc.chat, tc.message, keyword, now)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) || (got.ID == r.ID) != tc.keywordOK {
+			t.Fatal("keyword", tc, got.ID, err)
+		}
+		draws, err := s.messageBoostDraws(r.Chat, tc.chat, 2, tc.message, tc.reply, now)
+		var want []int64
+		if tc.boostOK {
+			want = []int64{r.ID}
+		}
+		if err != nil || !slices.Equal(draws, want) {
+			t.Fatal("boost", tc, draws, err)
+		}
+	}
+	if err := s.recordActivity(r.Chat, 2, 99, now-60, "before"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordActivity(r.Chat, 2, 105, now, "during"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(r.Chat, r.ID)
+	if err != nil || got.Comments != 1 {
+		t.Fatal("comment count", got.Comments, err)
+	}
+	if reason, err := s.ActivityRequirement(r, 2); err != nil || reason != "" {
+		t.Fatal("member message count", reason, err)
+	}
+	if _, err := s.Finish(r.Chat, r.ID, true, now); err != nil {
+		t.Fatal(err)
+	}
+	var changes int
+	if err := s.db.QueryRow("SELECT count(*) FROM lottery_card_changes WHERE lottery=?", r.ID).Scan(&changes); err != nil || changes != 0 {
+		t.Fatal("closed draw retained old card IDs", changes, err)
+	}
+}
 
 func activityTestDraw(t *testing.T, b *Bot, opts lotteryOptions, goal int64) lotteryRecord {
 	t.Helper()
@@ -98,9 +168,10 @@ func TestLotteryMessagesPointsAndCommentDraw(t *testing.T) {
 
 type inviteTestAPI struct {
 	Telegram
-	requests int
-	revoked  bool
-	blocked  string
+	requests   int
+	revoked    bool
+	blocked    string
+	slowMethod string
 }
 
 func TestLotteryPointRefundOnlyOnce(t *testing.T) {
@@ -134,11 +205,16 @@ func TestLotteryPointRefundOnlyOnce(t *testing.T) {
 }
 
 func (a *inviteTestAPI) Call(method string, p M) (any, error) {
+	if method == a.slowMethod {
+		time.Sleep(2 * time.Second)
+	}
 	switch method {
 	case "getChatMember":
 		status := "left"
 		if num(p["user_id"]) == 1 {
 			status = "administrator"
+		} else if num(p["user_id"]) == 24 {
+			return nil, &APIError{Code: 400, Description: "Bad Request: USER_NOT_PARTICIPANT"}
 		}
 		return M{"status": status}, nil
 	case "createChatInviteLink":
@@ -146,15 +222,116 @@ func (a *inviteTestAPI) Call(method string, p M) (any, error) {
 			return nil, fmt.Errorf("not a request link")
 		}
 		a.requests++
-		return M{"invite_link": "https://t.me/+testCampaign"}, nil
+		return M{"invite_link": "https://t.me/+testCampaign", "creates_join_request": true, "is_revoked": false, "is_primary": false}, nil
 	case "revokeChatInviteLink":
 		if a.blocked != "" && p["invite_link"] == a.blocked {
 			return nil, &APIError{Method: method, Code: 403, Description: "Forbidden"}
 		}
 		a.revoked = true
-		return true, nil
+		return M{"invite_link": p["invite_link"], "is_revoked": true}, nil
 	}
 	return a.Telegram.Call(method, p)
+}
+
+func TestLotteryReferralExpiresDuringTelegramCall(t *testing.T) {
+	for _, tc := range []struct {
+		prefix      string
+		uid         int64
+		method      string
+		wantCreated int
+	}{
+		{"getref", 1, "getChatMember", 0},
+		{"ref", 21, "getChatMember", 0},
+		{"ref", 21, "createChatInviteLink", 1},
+	} {
+		t.Run(tc.prefix+"/"+tc.method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newLotteryChatTest(t)
+				api := &inviteTestAPI{Telegram: f.api, slowMethod: tc.method}
+				f.b.api = api
+				r := activityTestDraw(t, f.b, lotteryOptions{MinInvites: 1}, 5)
+				if _, err := f.b.db.Exec("UPDATE lotteries SET target=0,deadline=? WHERE id=?", time.Now().Unix()+1, r.ID); err != nil {
+					t.Fatal(err)
+				}
+				payload := fmt.Sprintf("%s_%d", tc.prefix, r.ID)
+				if tc.prefix == "ref" {
+					payload += "_1"
+				}
+				handled, err := f.b.lotteryActivityStart(tc.uid, payload)
+				if !handled || err != nil {
+					t.Fatal(handled, err)
+				}
+				messages := f.api.requests["sendMessage"]
+				if len(messages) != 1 || !strings.Contains(str(messages[0]["text"]), "邀请已结束") || messages[0]["reply_markup"] != nil || api.requests != tc.wantCreated {
+					t.Errorf("expired invitation: messages=%v, created=%d", messages, api.requests)
+				}
+				var referrals, links int
+				if err := f.b.db.QueryRow("SELECT (SELECT count(*) FROM lottery_referrals),(SELECT count(*) FROM lottery_invite_links)").Scan(&referrals, &links); err != nil || referrals != 0 || links != tc.wantCreated {
+					t.Fatal(referrals, links, err)
+				}
+			})
+		})
+	}
+}
+
+func TestLotteryInviteReceipts(t *testing.T) {
+	const link = "https://t.me/+testCampaign"
+	for _, tc := range []struct {
+		name   string
+		revoke bool
+		reply  M
+		ok     bool
+	}{
+		{"created", false, M{"invite_link": link, "creates_join_request": true, "is_revoked": false, "is_primary": false}, true},
+		{"direct join", false, M{"invite_link": link, "creates_join_request": false, "is_revoked": false, "is_primary": false}, false},
+		{"already revoked", false, M{"invite_link": link, "creates_join_request": true, "is_revoked": true, "is_primary": false}, false},
+		{"missing status", false, M{"invite_link": link, "creates_join_request": true}, false},
+		{"primary", false, M{"invite_link": link, "creates_join_request": true, "is_revoked": false, "is_primary": true}, false},
+		{"public URL", false, M{"invite_link": "https://t.me/public", "creates_join_request": true, "is_revoked": false, "is_primary": false}, false},
+		{"revoked", true, M{"invite_link": link, "is_revoked": true}, true},
+		{"other link", true, M{"invite_link": "https://t.me/+other", "is_revoked": true}, false},
+		{"still active", true, M{"invite_link": link, "is_revoked": false}, false},
+		{"empty receipt", true, M{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newLotteryChatTest(t).b
+			r := activityTestDraw(t, b, lotteryOptions{MinInvites: 1}, 5)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				json.NewEncoder(w).Encode(M{"ok": true, "result": tc.reply})
+			}))
+			defer mock.Close()
+			b.api = &TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+			if tc.revoke {
+				if _, err := b.lotteries.Finish(b.group, r.ID, true, time.Now().Unix()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := b.db.Exec("INSERT INTO lottery_invite_links(lottery,link) VALUES(?,?)", r.ID, link); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.closeLotteryInviteLinks(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				got, err := b.lotteryGroupInvite(r)
+				if (err == nil) != tc.ok || tc.ok && got != link {
+					t.Fatal(got, err)
+				}
+			}
+			var retry int64
+			err := b.db.QueryRow("SELECT revoke_after FROM lottery_invite_links WHERE lottery=?", r.ID).Scan(&retry)
+			wantStored := tc.ok
+			if tc.revoke {
+				wantStored = !tc.ok
+			}
+			if !wantStored {
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal("unexpected saved link", err)
+				}
+			} else if err != nil || tc.revoke && retry <= time.Now().Unix() {
+				t.Fatal("missing link or retry", retry, err)
+			}
+		})
+	}
 }
 
 func TestLotteryInviteCleanupContinuesAfterPermissionFailure(t *testing.T) {
@@ -193,6 +370,45 @@ func TestLotteryInviteCleanupContinuesAfterPermissionFailure(t *testing.T) {
 	var retry int64
 	if err := b.db.QueryRow("SELECT link,revoke_after FROM lottery_invite_links").Scan(&link, &retry); err != nil || link != api.blocked || retry <= time.Now().Unix() || !api.revoked {
 		t.Fatal(link, retry, api.revoked, err)
+	}
+}
+
+func TestLotteryInviteCleanupChecksWhichResourceExpired(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		gone   bool
+	}{
+		{"Bad Request: INVITE_HASH_EXPIRED", true},
+		{"Bad Request: INVITE_HASH_INVALID", true},
+		{"Bad Request: access to the chat was revoked", false},
+		{"Bad Request: request expired", false},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			f := newLotteryChatTest(t)
+			b := f.b
+			r := activityTestDraw(t, b, lotteryOptions{MinInvites: 1}, 5)
+			now := time.Now().Unix()
+			if _, err := b.lotteries.Finish(b.group, r.ID, true, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.db.Exec("INSERT INTO lottery_invite_links(lottery,link) VALUES(?,?)", r.ID, "https://t.me/+testCampaign"); err != nil {
+				t.Fatal(err)
+			}
+			const retry = 100000
+			f.api.errors = map[string]error{"revokeChatInviteLink": &APIError{Code: 400, Description: tc.reason, RetryAfter: retry}}
+			if err := b.closeLotteryInviteLinks(); err != nil {
+				t.Fatal(err)
+			}
+			var due int64
+			err := b.db.QueryRow("SELECT revoke_after FROM lottery_invite_links WHERE lottery=?", r.ID).Scan(&due)
+			if tc.gone {
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal("kept a confirmed invalid invite", err)
+				}
+			} else if err != nil || due < now+retry {
+				t.Fatal("lost pending revocation or its retry deadline", due, err)
+			}
+		})
 	}
 }
 func TestLotteryReferralRequiresVerifiedNewMembership(t *testing.T) {

@@ -79,6 +79,35 @@ type testDrawCard struct {
 	msg int64
 }
 
+func TestLotteryCommandsRequireNumberForExternalReply(t *testing.T) {
+	f := newLotteryChatTest(t)
+	card := f.create(f.b.group, "3人")
+	f.command(1, f.b.group, "/create")
+	msg := M{"chat": M{"id": f.b.group, "type": "supergroup"}, "from": M{"id": 1}, "is_topic_message": true,
+		"message_thread_id": 78, "external_reply": M{"chat": M{"id": -77}, "message_id": card.msg}}
+	for _, cmd := range []string{"/winlist", "/cancel", "/winlist " + card.id, "/cancel " + card.id} {
+		msg["text"], msg["message_id"] = cmd, 1000+f.seq
+		f.route(M{"message": msg})
+		sends := f.api.requests["sendMessage"]
+		last := sends[len(sends)-1]
+		want := "编号"
+		if strings.Contains(cmd, " ") {
+			want = "抽奖 #" + card.id
+		}
+		if !strings.Contains(str(last["text"]), want) || num(last["message_thread_id"]) != 78 {
+			t.Errorf("%s: unexpected reply %v", cmd, last)
+		}
+		d, err := f.b.lotteries.Draft(f.b.group, 1)
+		if err != nil || d.Step != "prize" {
+			t.Fatalf("%s discarded an unrelated draft: %s, %v", cmd, d.Step, err)
+		}
+		draw, err := f.b.lotteries.ByCard(f.b.group, card.msg)
+		if err != nil || (draw.State == "cancelled") != (cmd == "/cancel "+card.id) {
+			t.Fatalf("%s: draw state=%q, err=%v", cmd, draw.State, err)
+		}
+	}
+}
+
 func (f *lotteryChatTest) create(chat int64, condition string) testDrawCard {
 	f.t.Helper()
 	sent := len(f.api.requests["sendMessage"])

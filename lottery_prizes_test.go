@@ -100,7 +100,21 @@ func TestLotteryPrizeSnapshot(t *testing.T) {
 	if _, err := s.Finish(chat, draw.ID, false, 100); err == nil {
 		t.Fatal("attempted to allocate a corrupt weight with no matching payments")
 	}
-	if _, err := s.db.Exec("UPDATE lottery_entry_weights SET boosts=65 WHERE lottery=?", draw.ID); err != nil {
+	if _, err := s.db.Exec("DELETE FROM lottery_entry_weights WHERE lottery=? AND uid=2", draw.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Finish(chat, draw.ID, false, 100); err == nil {
+		t.Fatal("settled a paid entry at base weight after losing its weight row")
+	}
+	saved, err := s.Get(chat, draw.ID)
+	if err != nil || saved.State != "open" || len(saved.Winners) != 0 {
+		t.Fatal(saved, err)
+	}
+	var announcements int
+	if err := s.db.QueryRow("SELECT count(*) FROM lottery_announcements WHERE lottery=?", draw.ID).Scan(&announcements); err != nil || announcements != 0 {
+		t.Fatal(announcements, err)
+	}
+	if _, err := s.db.Exec("INSERT INTO lottery_entry_weights(lottery,uid,boosts) VALUES(?,2,65)", draw.ID); err != nil {
 		t.Fatal(err)
 	}
 	r, err := s.Finish(chat, draw.ID, false, 100)
@@ -144,6 +158,33 @@ func TestMultiPrizeCardFitsTelegram(t *testing.T) {
 			if !strings.Contains(text, p.Name) {
 				t.Fatalf("%s missing %q", state, p.Name)
 			}
+		}
+	}
+}
+
+func TestInvalidPrizeCountsLeaveDrawOpen(t *testing.T) {
+	s := testLotteryStore(t, filepath.Join(t.TempDir(), "draw.db"))
+	for i, count := range []int{-1, 0, 21} {
+		draw, err := s.Create(-10, -10, int64(i+1), "月卡", 1, 100, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetCard(draw.Chat, draw.ID, int64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+		opts, err := json.Marshal(lotteryOptions{Prizes: []lotteryPrize{{"异常奖项", count}, {"月卡", 1}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec("UPDATE lotteries SET options=? WHERE id=?", string(opts), draw.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Finish(draw.Chat, draw.ID, false, 100); err == nil {
+			t.Errorf("draw accepted prize count %d", count)
+		}
+		saved, err := s.Get(draw.Chat, draw.ID)
+		if err != nil || saved.State != "open" {
+			t.Errorf("prize count %d left draw %q: %v", count, saved.State, err)
 		}
 	}
 }

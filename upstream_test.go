@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -158,6 +161,73 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 	}
 }
 
+func TestTelegramConfirmsEditedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		reply      string
+		inline, ok bool
+	}{
+		{`{"message_id":12,"chat":{"id":-42}}`, false, true},
+		{`{"message_id":13,"chat":{"id":-42}}`, false, false},
+		{`{"message_id":12,"chat":{"id":-43}}`, false, false},
+		{`{}`, false, false}, {`true`, false, false},
+		{`true`, true, true}, {`{}`, true, false},
+	} {
+		t.Run(fmt.Sprintf("%t/%s", tc.inline, tc.reply), func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"ok":true,"result":%s}`, tc.reply)
+			}))
+			defer s.Close()
+			api := &TelegramAPI{base: s.URL + "/", client: s.Client()}
+			args := M{"chat_id": int64(-42), "message_id": int64(12)}
+			if tc.inline {
+				args = M{"inline_message_id": "inline-fixture"}
+			}
+			_, err := api.Call("editMessageText", args)
+			if (err == nil) != tc.ok {
+				t.Fatalf("confirmation error=%v", err)
+			}
+		})
+	}
+}
+
+func TestTelegramRequiresCompleteRestrictionState(t *testing.T) {
+	for _, tc := range []struct {
+		status         string
+		until          any
+		omitPermission bool
+		valid          bool
+	}{
+		{"kicked", nil, false, false}, {"kicked", "0", false, false},
+		{"kicked", -1, false, false}, {"kicked", 0, false, true},
+		{"restricted", nil, false, false}, {"restricted", 0, true, false},
+		{"restricted", 0, false, true}, {"restricted", 2000000000, false, true},
+	} {
+		member := M{"user": M{"id": 42}, "status": tc.status}
+		if tc.until != nil {
+			member["until_date"] = tc.until
+		}
+		if tc.status == "restricted" {
+			member["is_member"] = true
+			for _, key := range chatPermissions {
+				member[key] = false
+			}
+			if tc.omitPermission {
+				delete(member, "can_send_photos")
+			}
+		}
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(M{"ok": true, "result": member})
+		}))
+		api := TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+		_, err := api.Call("getChatMember", M{"chat_id": -27, "user_id": 42})
+		mock.Close()
+		var apiErr *APIError
+		if (err == nil) != tc.valid || err != nil && (!errors.As(err, &apiErr) || apiErr.Code != 503) {
+			t.Errorf("%+v: got %v", tc, err)
+		}
+	}
+}
+
 func TestEightSignificantDecimalDigits(t *testing.T) {
 	cases := map[string]string{"0": "0", "7.2000000": "7.2", "0.000012640079": "0.000012640079", "149.123456789": "149.12346", "0.999999995": "1", "1.23456785": "1.2345678", "1.23456795": "1.234568", "999999999999999.99999999": "1000000000000000", "002": "2", "0.0000000000000000001": "0.0000000000000000001"}
 	for raw, want := range cases {
@@ -240,7 +310,14 @@ func TestExchangeCacheDecimalAndCooldown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if calls != 2 || time.Until(service.failedUntil) < 50*time.Minute {
+	restarted, err := NewExchange(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.url = srv.URL
+	_, err = restarted.Convert([]string{"USD", "CNY"})
+	var until int64
+	if !errors.Is(err, errRateUnavailable) || db.QueryRow("SELECT value FROM meta WHERE key='exchange_retry'").Scan(&until) != nil || time.Until(time.Unix(until, 0)) < 50*time.Minute || calls != 2 {
 		t.Fatalf("failed cooldown; got %d calls", calls)
 	}
 }
@@ -309,11 +386,20 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 			t.Fatal(tc, err)
 		}
 	}
-	got, err := b.Query([]string{"45717360"})
-	if err != nil || got != text || calls != 4 || time.Until(b.failedUntil) < 9*time.Minute {
+	restarted, err := NewBinLookup(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.url = srv.URL + "/"
+	if _, err := restarted.Query([]string{"444444"}); !errors.Is(err, errBinUnavailable) {
+		t.Fatal("lost BIN cooldown after restart", err)
+	}
+	got, err := restarted.Query([]string{"45717360"})
+	var until int64
+	if err != nil || got != text || calls != 4 || db.QueryRow("SELECT value FROM meta WHERE key='bin_retry'").Scan(&until) != nil || time.Until(time.Unix(until, 0)) < 9*time.Minute {
 		t.Fatal(calls, err)
 	}
-	if _, err := db.Exec("UPDATE bin_cache SET fetched=0"); err != nil {
+	if _, err := db.Exec("UPDATE bin_cache SET fetched=unixepoch()-86401"); err != nil {
 		t.Fatal(err)
 	}
 	if err = b.Prune(); err != nil {
@@ -322,6 +408,67 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM bin_cache").Scan(&n); err != nil || n != 0 {
 		t.Fatal(err, n)
+	}
+}
+
+func TestBINEmptyUpstreamResultBacksOff(t *testing.T) {
+	db := queryToolDB(t)
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		fmt.Fprint(w, `{"bank":{},"scheme":null}`)
+	}))
+	defer srv.Close()
+	for _, number := range []string{"123456", "654321"} {
+		b, err := NewBinLookup(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.url = srv.URL + "/"
+		if _, err := b.Query([]string{number}); !errors.Is(err, errBinUnavailable) {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("empty upstream result made %d requests", calls)
+	}
+}
+
+func TestBINReplyFitsTelegramFromUpstreamAndExistingCache(t *testing.T) {
+	db := queryToolDB(t)
+	b, err := NewBinLookup(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := strings.Repeat("💳", 2300)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/111111" {
+			t.Errorf("unexpected lookup for cached BIN %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(M{"scheme": "visa", "bank": M{"url": large, "name": "Bank & Co"}})
+	}))
+	defer srv.Close()
+	b.url = srv.URL + "/"
+	raw, err := json.Marshal(binPayload{Version: 3, Scheme: "visa", BankURL: large, BankName: "Bank & Co"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO bin_cache VALUES(?,unixepoch(),?)", "222222", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{"111111", "222222"} {
+		body, err := b.Query([]string{bin})
+		if err != nil || !strings.Contains(body, "Bank &amp; Co") || len(utf16.Encode([]rune(html.UnescapeString(body)))) > 4096 {
+			t.Errorf("BIN %s produced an unusable reply (%d bytes): %v", bin, len(body), err)
+		}
+	}
+	var cached binPayload
+	var saved string
+	if err := db.QueryRow("SELECT payload FROM bin_cache WHERE bin='111111'").Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(saved), &cached); err != nil || cached.BankURL != "" {
+		t.Fatal("cached an oversized or partial issuer URL", err)
 	}
 }
 

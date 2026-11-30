@@ -116,6 +116,18 @@ func (api wizardMembership) Call(method string, args M) (any, error) {
 	return api.Telegram.Call(method, args)
 }
 
+func TestPrizeQuantityAfterSeparatorInName(t *testing.T) {
+	f := newLotteryChatTest(t)
+	for _, name := range []string{"礼盒*A", "组合×特别版"} {
+		f.command(1, 1, "/create")
+		f.command(1, 1, name+" * 2")
+		d, err := f.b.lotteries.Draft(1, 1)
+		if err != nil || d.Step != "entry" || d.Prize != name || d.Slots != 2 {
+			t.Errorf("%q: step %q, prize %q, slots %d, error %v", name, d.Step, d.Prize, d.Slots, err)
+		}
+	}
+}
+
 func TestLotteryWizard(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, condition string

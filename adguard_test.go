@@ -76,6 +76,7 @@ func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 		t.Fatalf("removal retry deadline lost: %d, %v", at, err)
 	}
 	delete(f.api.errors, "unbanChatMember")
+	f.exec("UPDATE meta SET value=0 WHERE key='ad_flood_unbanChatMember'")
 	f.exec("UPDATE ad_warnings SET at=0 WHERE uid=10")
 	restarted, err := newAdGuard(f.v.b)
 	if err != nil {
@@ -174,6 +175,43 @@ func TestAdModerationAndWhitelist(t *testing.T) {
 	}
 }
 
+func TestAdActionFloodWaitAcrossMembers(t *testing.T) {
+	for _, method := range []string{"getChatMember", "deleteMessage", "unbanChatMember"} {
+		t.Run(method, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			b := f.v.b
+			b.ai.typesafeKey = "fixture"
+			for uid := 2; uid <= 4; uid++ {
+				f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(?,2,0)", uid)
+				f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,?,?,'','ad',1,0)", b.group, uid, uid)
+			}
+			if method == "getChatMember" {
+				f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(10,3,0)")
+			}
+			f.api.errors[method] = &APIError{Method: method, Code: 429, RetryAfter: 120}
+			if err := b.ads.Drain(); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := newAdGuard(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Close()
+			for range 3 {
+				if err := restarted.Drain(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := len(f.api.requests[method]); n != 1 {
+				t.Fatalf("%s called %d times within one flood wait", method, n)
+			}
+			if method == "unbanChatMember" && len(f.api.requests["deleteMessage"]) != 3 {
+				t.Fatal("removal flood wait blocked message deletion")
+			}
+		})
+	}
+}
+
 func TestAdCommandsRequireOneTarget(t *testing.T) {
 	f := makeVerificationFixture(t)
 	msg := M{"chat": M{"id": f.v.b.group}, "reply_to_message": M{"from": M{"id": 99}}}
@@ -191,6 +229,74 @@ func TestAdCommandsRequireOneTarget(t *testing.T) {
 	}
 }
 
+func TestAdDeletionAfterRightsReturn(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		code   int
+		reason string
+	}{
+		{"deleteMessage", 400, "Bad Request: not enough rights to delete messages"},
+		{"getChatMember", 403, "Forbidden: bot was kicked from the supergroup chat"},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			g := f.v.b.ads
+			f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at,expires) VALUES(?,1,2,'','ad',1,0,unixepoch()+3600),(?,2,3,'','ad',1,0,unixepoch()+3600)", g.b.group, g.b.group)
+			f.api.errors[tc.method] = &APIError{Code: tc.code, Description: tc.reason}
+			run := func() {
+				t.Helper()
+				if err := g.retryCheck(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run()
+			run()
+			var jobs, warnings int
+			if err := f.db.QueryRow("SELECT count(*),(SELECT count(*) FROM ad_warnings) FROM ad_pending_checks").Scan(&jobs, &warnings); err != nil || jobs != 2 || warnings != 0 || len(f.api.requests[tc.method]) != 1 {
+				t.Fatalf("permission outage: jobs=%d warnings=%d calls=%d err=%v", jobs, warnings, len(f.api.requests[tc.method]), err)
+			}
+			delete(f.api.errors, tc.method)
+			f.exec("UPDATE meta SET value=0 WHERE key=?", "ad_flood_"+tc.method)
+			f.exec("UPDATE ad_pending_checks SET retry_at=0")
+			run()
+			f.api.errors["deleteMessage"] = &APIError{Code: 400, Description: "Bad Request: message to delete not found"}
+			run()
+			run()
+			var members, uid int
+			if err := f.db.QueryRow("SELECT count(*),min(uid),sum(count) FROM ad_warnings").Scan(&members, &uid, &warnings); err != nil || members != 1 || uid != 2 || warnings != 1 || g.Busy() {
+				t.Fatalf("recovery: members=%d uid=%d warnings=%d err=%v", members, uid, warnings, err)
+			}
+		})
+	}
+}
+
+func TestAdMessageSpecificRefusalExpires(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	b.ai.typesafeKey = "test"
+	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at,expires) VALUES(?,1,2,'','ad',1,0,unixepoch()+3600),(?,2,3,'','ad',1,0,unixepoch()+3600)", b.group, b.group)
+	f.api.errors["deleteMessage"] = &APIError{Code: 400, Description: "Bad Request: message can't be deleted"}
+	if err := b.ads.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	var due int64
+	if err := f.db.QueryRow("SELECT retry_at FROM ad_pending_checks WHERE message=1").Scan(&due); err != nil || due <= time.Now().Unix() {
+		t.Fatal("missing deferred deletion", due, err)
+	}
+	delete(f.api.errors, "deleteMessage")
+	if err := b.ads.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	f.exec("UPDATE ad_pending_checks SET expires=unixepoch()-1,retry_at=0 WHERE message=1")
+	if err := b.ads.Drain(); err != nil || b.ads.Busy() {
+		t.Fatal("expired deletion still pending", err)
+	}
+	deletions := f.api.requests["deleteMessage"]
+	if len(deletions) != 2 || num(deletions[0]["message_id"]) != 1 || num(deletions[1]["message_id"]) != 2 {
+		t.Fatal("specific refusal blocked other messages or retried after expiry", deletions)
+	}
+}
+
 func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.v.b.ai.typesafeKey = "test"
@@ -204,7 +310,8 @@ func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	}
 	delete(f.api.errors, "deleteMessage")
 	f.api.errors["getChatMember"] = &APIError{Code: 429, RetryAfter: 100}
-	if err := f.v.b.ads.punish(t.Context(), job, 1); err != nil {
+	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,?,?,'','ad',1,0)", f.v.b.group, job.id, job.uid)
+	if err := f.v.b.ads.retryCheck(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var due int64
@@ -212,6 +319,7 @@ func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 		t.Fatal("lost deferred ad check", err)
 	}
 	delete(f.api.errors, "getChatMember")
+	f.exec("UPDATE meta SET value=0 WHERE key='ad_flood_getChatMember'")
 	f.exec("UPDATE ad_pending_checks SET retry_at=0")
 	restarted, err := newAdGuard(f.v.b)
 	if err != nil {
@@ -227,6 +335,17 @@ func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	var count int
 	if err := f.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=2").Scan(&count); err != nil || count != 1 || len(f.api.requests["sendMessage"]) != 1 {
 		t.Fatalf("count=%d err=%v, duplicated warning for a replay or superseded edit", count, err)
+	}
+}
+
+func TestIdleChatPrunesExpiredWarningIDs(t *testing.T) {
+	f := makeVerificationFixture(t)
+	f.exec("INSERT INTO ad_warned_messages VALUES(?,1,unixepoch()-31*86400),(?,2,unixepoch())", f.v.b.group, f.v.b.group)
+	f.v.b.maintenance()
+	var id int64
+	var count int
+	if err := f.db.QueryRow("SELECT count(*),max(message) FROM ad_warned_messages").Scan(&count, &id); err != nil || count != 1 || id != 2 {
+		t.Fatalf("remaining IDs: count=%d max=%d err=%v", count, id, err)
 	}
 }
 
@@ -260,6 +379,96 @@ func TestAdRecoveryRespectsExemptions(t *testing.T) {
 	}
 }
 
+func TestAdPendingActionsUseCurrentThresholdAfterRestart(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	b.ai.typesafeKey = "fixture"
+	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'','ad',0.96,0),(?,2,3,'','ad',0.99,0)", b.group, b.group)
+	b.cfg["AD_THRESHOLD"] = "0.99"
+	restarted, err := newAdGuard(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	for range 2 {
+		if err := restarted.Drain(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted := f.api.requests["deleteMessage"]
+	if restarted.Busy() || len(deleted) != 1 || num(deleted[0]["message_id"]) != 2 {
+		t.Fatalf("applied a stale threshold: %v", deleted)
+	}
+}
+
+func TestAdDeletionAfterSenderLeft(t *testing.T) {
+	for _, tc := range []struct {
+		status     string
+		lookupErr  error
+		wantDelete bool
+	}{
+		{"left", nil, true},
+		{"absent", &APIError{Code: 400, Description: "Bad Request: USER_NOT_PARTICIPANT"}, true},
+		{"unavailable", &APIError{Code: 400, Description: "Bad Request: member list is inaccessible"}, false},
+		{"administrator", nil, false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			b := f.v.b
+			f.api.groupStatus, f.api.groupLookupErr = tc.status, tc.lookupErr
+			f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at,expires) VALUES(?,17,2,'A','ad',1,0,unixepoch()+3600)", b.group)
+			if err := b.ads.retryCheck(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			deleted := f.api.requests["deleteMessage"]
+			if (len(deleted) == 1) != tc.wantDelete || tc.wantDelete && num(deleted[0]["message_id"]) != 17 {
+				t.Fatalf("unexpected deletions: %v", deleted)
+			}
+			var warnings int
+			if err := f.db.QueryRow("SELECT count(*) FROM ad_warnings").Scan(&warnings); err != nil || warnings != 0 {
+				t.Fatal(warnings, err)
+			}
+		})
+	}
+}
+
+func TestAdWarningRequiresMatchingMemberAndConfirmedDeletion(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	var memberChecks, deletions atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/getChatMember":
+			uid := 2
+			if memberChecks.Add(1) == 1 {
+				uid = 3
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"status":"member","user":{"id":%d}}}`, uid)
+		case "/deleteMessage":
+			if deletions.Add(1) == 1 {
+				fmt.Fprint(w, `{"ok":true,"result":{}}`)
+			} else {
+				fmt.Fprint(w, `{"ok":true,"result":true}`)
+			}
+		default:
+			t.Errorf("unexpected method %s", r.URL.Path)
+		}
+	}))
+	defer mock.Close()
+	b.api = &TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,7,2,'','ad',1,0)", b.group)
+	for i := range 3 {
+		f.exec("UPDATE ad_pending_checks SET retry_at=0")
+		if err := b.ads.retryCheck(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var warned bool
+		if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM ad_warnings WHERE uid=2)").Scan(&warned); err != nil || warned != (i == 2) || deletions.Load() != int32(i) {
+			t.Fatalf("attempt %d: warnings=%v deletions=%d err=%v", i+1, warned, deletions.Load(), err)
+		}
+	}
+}
+
 func TestPendingAdNoticeFailureDoesNotDelayRemoval(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.v.b.ai.typesafeKey = "test"
@@ -268,6 +477,59 @@ func TestPendingAdNoticeFailureDoesNotDelayRemoval(t *testing.T) {
 	f.api.errors["sendMessage"] = &APIError{Code: 429, RetryAfter: 120}
 	if err := f.v.b.ads.Drain(); err != nil || len(f.api.requests["unbanChatMember"]) != 1 {
 		t.Fatal("failed notice blocked an independent removal", err)
+	}
+}
+
+func TestAdNoticeNeedsTelegramMessageReceipt(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	for _, tc := range []struct {
+		result string
+		sent   bool
+	}{
+		{`true`, false},
+		{`{}`, false},
+		{fmt.Sprintf(`{"chat":{"id":%d}}`, b.group), false},
+		{fmt.Sprintf(`{"chat":{"id":%d},"message_id":0.5}`, b.group), false},
+		{fmt.Sprintf(`{"chat":{"id":%d},"message_id":8}`, b.group-1), false},
+		{fmt.Sprintf(`{"chat":{"id":%d},"message_id":0}`, b.group), true},
+		{fmt.Sprintf(`{"chat":{"id":%d},"message_id":8}`, b.group), true},
+	} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"ok":true,"result":%s}`, tc.result)
+		}))
+		b.api = &TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+		f.exec("INSERT INTO ad_notices(uid,warning,body) VALUES(2,1,'警告')")
+		if err := b.ads.sendNotices(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mock.Close()
+		var pending, deferred bool
+		err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ad_notices),EXISTS(
+			SELECT 1 FROM meta WHERE key='ad_notice_retry' AND cast(value AS INTEGER)>unixepoch())`).Scan(&pending, &deferred)
+		if err != nil || pending == tc.sent || deferred == tc.sent {
+			t.Errorf("receipt %s: pending=%v deferred=%v err=%v", tc.result, pending, deferred, err)
+		}
+		f.exec("DELETE FROM meta WHERE key='ad_notice_retry'")
+		f.exec("DELETE FROM ad_notices")
+	}
+}
+
+func TestTelegramChatLookupMatchesRequestedProfile(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"id":17,"username":"example","active_usernames":["alias"]}}`)
+	}))
+	defer mock.Close()
+	api := &TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+	for _, tc := range []struct {
+		ref any
+		ok  bool
+	}{{18, false}, {17, true}, {"17", true}, {"18", false}, {"@Example", true}, {"@Alias", true}, {"@another", false}} {
+		_, err := api.Call("getChat", M{"chat_id": tc.ref})
+		var apiErr *APIError
+		if (err == nil) != tc.ok || (err != nil && (!errors.As(err, &apiErr) || apiErr.Code != 503)) {
+			t.Errorf("requested %v: %v", tc.ref, err)
+		}
 	}
 }
 
@@ -292,18 +554,66 @@ func TestAdManagementRepliesInCommandTopic(t *testing.T) {
 	}
 }
 
+func TestAdManagementRollsBackWhenAuditFails(t *testing.T) {
+	for _, command := range []string{"/whitelist add 2", "/whitelist remove 2", "/clearwarn 2", "/clearwarn all"} {
+		t.Run(command, func(t *testing.T) {
+			f := makeVerificationFixture(t)
+			f.api.groupStatus = "administrator"
+			b := f.v.b
+			white := command == "/whitelist remove 2"
+			if white {
+				f.exec("INSERT INTO ad_whitelist VALUES(2,'A',1,0)")
+			}
+			f.exec("INSERT INTO ad_warnings VALUES(2,2,0)")
+			f.exec("INSERT INTO ad_notices(uid,warning,body) VALUES(2,1,'notice')")
+			f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'A','ad',1,0)", b.group)
+			f.exec("CREATE TRIGGER fail_ad_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'audit unavailable'); END")
+			msg := M{"text": command, "chat": M{"id": b.group}, "from": M{"id": 1}}
+			if err := b.ads.Command(msg, strings.Fields(command)[0]); err == nil {
+				t.Fatal("audit error was not reported")
+			}
+			var whitelisted bool
+			var warnings, pending, notices int
+			err := f.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ad_whitelist), (SELECT count(*) FROM ad_warnings),
+				(SELECT count(*) FROM ad_pending_checks), (SELECT count(*) FROM ad_notices)`).Scan(&whitelisted, &warnings, &pending, &notices)
+			if err != nil || whitelisted != white || warnings != 1 || pending != 1 || notices != 1 {
+				t.Fatalf("whitelist=%v warnings=%d pending=%d notices=%d err=%v", whitelisted, warnings, pending, notices, err)
+			}
+			f.exec("DROP TRIGGER fail_ad_audit")
+			if err := b.ads.Command(msg, strings.Fields(command)[0]); err != nil {
+				t.Fatal(err)
+			}
+			var audits int
+			if err := f.db.QueryRow("SELECT count(*) FROM audit WHERE actor=1").Scan(&audits); err != nil || audits != 1 {
+				t.Fatalf("audits after retry=%d err=%v", audits, err)
+			}
+		})
+	}
+}
+
 func TestAdMessageIncludesHiddenLinksAndCaptionlessButtons(t *testing.T) {
 	const target = "https://example.com/promo"
 	entity := []any{M{"type": "text_link", "url": target}}
 	keyboard := M{"inline_keyboard": []any{[]any{M{"text": "打开", "url": target}}}}
+	prefix := strings.Repeat("🐱", 2100) + " "
 	for _, message := range []M{
 		{"text": strings.Repeat("文字", 1500), "entities": entity},
+		{"text": prefix + target, "entities": []any{M{"type": "url", "offset": 4201, "length": len(target)}}},
+		{"text": "打开预览", "link_preview_options": M{"url": target}},
 		{"caption": "照片", "caption_entities": entity},
 		{"photo": []any{M{}}, "reply_markup": keyboard},
 	} {
-		if text := clipRunes(adMessageText(message), 2000); !strings.Contains(text, target) {
+		if text := adMessageText(message); !strings.Contains(text, target) {
 			t.Fatal("moderation did not receive the link destination")
 		}
+	}
+	if text := adMessageText(M{"text": "plain", "link_preview_options": M{"url": target, "is_disabled": true}}); text != "plain" {
+		t.Fatal("disabled preview affected the verdict input", text)
+	}
+	content := target + strings.Repeat("字", 2000-len(target))
+	message := M{"text": content, "entities": []any{M{"type": "url", "offset": 0, "length": len(target)}}, "link_preview_options": M{"url": target}}
+	if text := adMessageText(message); text != content {
+		t.Fatal("duplicate URL metadata displaced the end of the message")
 	}
 }
 
@@ -584,5 +894,148 @@ func TestAdDisabledStillDeliversOutstandingNotice(t *testing.T) {
 	f.exec("INSERT INTO ad_warnings VALUES(2,3,0)")
 	if err := f.v.b.ads.Drain(); err != nil || len(f.api.requests["sendMessage"]) != 1 || len(f.api.requests["getChatMember"]) != 0 {
 		t.Fatal("stopping classification also stopped delivering prior decisions", err)
+	}
+}
+
+func TestMemberProfileQueueRestoresKnownGroupMembersOnce(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	f.exec("INSERT INTO lottery_accounts VALUES(?,2,1,1,x'',1,1),(?,3,1,1,x'',1,1),(?,9,1,1,x'',1,1)", b.group, b.group, b.channel)
+	f.exec("INSERT INTO lottery_known_members VALUES(?,3,0),(?,4,1),(?,5,1),(?,8,1)", b.group, b.group, b.group, b.channel)
+	f.exec("INSERT INTO ad_whitelist VALUES(5,'member',1,0)")
+	f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state) VALUES(6,?,'member','',0,'passed'),(7,?,'member','',0,'passed')", b.group, b.channel)
+	f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state,approved) VALUES(12,12,'request','',0,'passed',1),(13,13,'request','',0,'passed',0)")
+	f.exec("INSERT INTO ad_warnings VALUES(14,1,0)")
+	f.exec("INSERT INTO lotteries(id,chat,source_chat,source,prize,slots,deadline,target) VALUES(1,?,?,12,'test',1,0,2)", b.group, b.group)
+	f.exec("INSERT INTO lottery_entries VALUES(1,11,'player',1)")
+	f.exec(`CREATE TRIGGER stop_sweep BEFORE INSERT ON meta WHEN NEW.key='member_profiles_seeded'
+		BEGIN SELECT RAISE(ABORT,'cannot save completion'); END`)
+	var count int
+	if err := seedMemberProfiles(b); err == nil {
+		t.Fatal("sweep lost marker error")
+	}
+	if err := f.db.QueryRow("SELECT count(*) FROM member_profile_checks").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("partially seeded queue=%d err=%v", count, err)
+	}
+	f.exec("DROP TRIGGER stop_sweep")
+	if err := seedMemberProfiles(b); err != nil {
+		t.Fatal(err)
+	}
+	var ids string
+	if err := f.db.QueryRow("SELECT group_concat(uid,',') FROM (SELECT uid FROM member_profile_checks ORDER BY uid)").Scan(&ids); err != nil || ids != "2,4,6,11,12,14" {
+		t.Fatalf("restored group members=%s err=%v", ids, err)
+	}
+	f.exec("DELETE FROM member_profile_checks")
+	if err := seedMemberProfiles(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QueryRow("SELECT count(*) FROM member_profile_checks").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("startup repeated the sweep, count=%d err=%v", count, err)
+	}
+}
+
+func TestMemberProfileQueueChecksActiveSendersAndHonorsFloodWait(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	f.exec("INSERT INTO ad_whitelist VALUES(10,'member',1,0)")
+	send := func(event string, chat, uid int64, extras M) {
+		t.Helper()
+		msg := M{"chat": M{"id": chat, "type": "supergroup"}, "from": M{"id": uid}, "message_id": 123, "photo": []any{M{}}}
+		for k, v := range extras {
+			msg[k] = v
+		}
+		if err := b.handle(M{event: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("message", b.group, 2, nil)
+	send("edited_message", b.group, 2, nil)
+	send("edited_message", b.group, 3, nil)
+	send("message", b.group, 9, M{"sender_chat": M{"id": b.group}})
+	send("message", b.group, 9, M{"from": M{"id": 9, "is_bot": true}})
+	send("edited_message", b.group, 10, nil)
+	send("message", b.channel, 11, nil)
+	send("message", 12, 12, M{"chat": M{"id": 12, "type": "private"}})
+	for _, chat := range []int64{b.group, b.channel} {
+		uid := int64(4)
+		if chat == b.channel {
+			uid = 11
+		}
+		if err := b.handle(M{"callback_query": M{"id": "button", "from": M{"id": uid}, "message": M{"chat": M{"id": chat}}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ids string
+	if err := f.db.QueryRow("SELECT group_concat(uid,',') FROM (SELECT uid FROM member_profile_checks ORDER BY uid)").Scan(&ids); err != nil || ids != "2,3,4" || len(f.api.requests["getChat"]) != 0 {
+		t.Fatalf("queued=%s synchronous lookups=%d err=%v", ids, len(f.api.requests["getChat"]), err)
+	}
+
+	var lookups, bans atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := decodeObject(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		switch r.URL.Path {
+		case "/getChat":
+			if lookups.Add(1) == 1 {
+				w.WriteHeader(429)
+				fmt.Fprint(w, `{"ok":false,"parameters":{"retry_after":120}}`)
+				return
+			}
+			if num(p["chat_id"]) == 4 {
+				w.WriteHeader(403)
+				fmt.Fprint(w, `{"ok":false,"description":"Forbidden"}`)
+				return
+			}
+			bio := ""
+			if num(p["chat_id"]) == 2 {
+				bio = "https://t.me/sooo?start=a_123"
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"type":"private","id":%d,"bio":%q}}`, num(p["chat_id"]), bio)
+		case "/getChatMember":
+			fmt.Fprintf(w, `{"ok":true,"result":{"status":"member","user":{"id":%d,"is_bot":false}}}`, num(p["user_id"]))
+		case "/banChatMember":
+			if num(p["chat_id"]) != b.group || num(p["user_id"]) != 2 {
+				t.Errorf("banned wrong member: %v", p)
+			}
+			bans.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected lookup: %s", r.URL.Path)
+		}
+	}))
+	defer mock.Close()
+	b.api = &TelegramAPI{base: mock.URL + "/", client: mock.Client()}
+	drain := func() {
+		t.Helper()
+		if err := b.ads.Drain(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drain()
+	var retry int64
+	if err := f.db.QueryRow("SELECT value FROM meta WHERE key='member_profiles_retry'").Scan(&retry); err != nil || retry < time.Now().Unix()+119 {
+		t.Fatal("missing server retry deadline", retry, err)
+	}
+	drain()
+	if bans.Load() != 0 || lookups.Load() != 1 {
+		t.Fatal("flood wait ignored")
+	}
+	f.exec("DELETE FROM meta WHERE key='member_profiles_retry'")
+	drain()
+	drain()
+	drain()
+	send("message", b.group, 3, nil)
+	drain()
+	if bans.Load() != 1 || lookups.Load() != 4 {
+		t.Fatalf("bans=%d lookups=%d", bans.Load(), lookups.Load())
+	}
+	f.exec("UPDATE member_profile_checks SET due=0 WHERE uid=3")
+	send("edited_message", b.group, 3, nil)
+	drain()
+	if lookups.Load() != 5 || bans.Load() != 1 {
+		t.Fatal("active member was not rechecked after cooldown")
 	}
 }

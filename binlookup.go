@@ -8,13 +8,16 @@ import (
 	"html"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 )
 
 const binUsage = "用法：/bin 45717360（6–8 位数字）。"
+const binCacheTTL = 24 * time.Hour
 
 var errBinUnavailable = errors.New("BIN 查询服务暂时不可用，请稍后重试。")
 var binLevels = regexp.MustCompile(`(?i)BUSINESS|CORPORATE|PLATINUM|GOLD|CLASSIC|SIGNATURE|INFINITE|WORLD|PREMIER|PREMIUM`)
@@ -23,14 +26,13 @@ var binFunding = map[string]string{"credit": "贷记", "debit": "借记", "charg
 var binCurrency = map[string]string{"CNY": "人民币", "USD": "美元", "EUR": "欧元", "GBP": "英镑", "JPY": "日元", "HKD": "港币", "TWD": "新台币", "KRW": "韩元", "SGD": "新加坡元", "AUD": "澳元"}
 
 type BinLookup struct {
-	db          *sql.DB
-	url         string
-	mu          sync.Mutex
-	failedUntil time.Time
+	db  *sql.DB
+	url string
+	mu  sync.Mutex
 }
 
 func NewBinLookup(db *sql.DB) (*BinLookup, error) {
-	_, err := db.Exec("CREATE TABLE IF NOT EXISTS bin_cache(bin TEXT PRIMARY KEY, fetched INTEGER, payload TEXT NOT NULL)")
+	_, err := db.Exec(metaSchema + "CREATE TABLE IF NOT EXISTS bin_cache(bin TEXT PRIMARY KEY, fetched INTEGER, payload TEXT NOT NULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +40,7 @@ func NewBinLookup(db *sql.DB) (*BinLookup, error) {
 }
 
 func (b *BinLookup) Prune() error {
-	_, err := b.db.Exec("DELETE FROM bin_cache WHERE fetched < ?", time.Now().Add(-7*24*time.Hour).Unix())
+	_, err := b.db.Exec("DELETE FROM bin_cache WHERE fetched <= ?", time.Now().Add(-binCacheTTL).Unix())
 	return err
 }
 
@@ -60,6 +62,26 @@ type binPayload struct {
 
 func (p binPayload) usable() bool {
 	return p.Version == 3 && p != (binPayload{Version: 3})
+}
+
+// Reserve room for labels and flags in the 4096-unit message. When necessary,
+// omit whole fields so a shortened phone number or URL is never shown as valid.
+func (p *binPayload) fitReply() {
+	fields := [...]*string{&p.Scheme, &p.Brand, &p.Type, &p.Country, &p.Emoji, &p.Alpha2, &p.Currency, &p.BankName, &p.BankURL, &p.BankPhone}
+	var sizes [len(fields)]int
+	total := 0
+	for i, field := range fields {
+		for _, r := range *field {
+			sizes[i] += utf16.RuneLen(r)
+		}
+		total += sizes[i]
+	}
+	for total > 3800 {
+		i := slices.Index(sizes[:], slices.Max(sizes[:]))
+		total -= sizes[i]
+		sizes[i] = 0
+		*fields[i] = ""
+	}
 }
 
 func cleanBinValue(v any) string {
@@ -108,8 +130,11 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	err := b.db.QueryRow("SELECT fetched,payload FROM bin_cache WHERE bin=?", number).Scan(&fetched, &raw)
 	if err == nil {
 		var cached binPayload
-		if now.Unix()-fetched < 86400 && json.Unmarshal([]byte(raw), &cached) == nil && cached.usable() {
-			return cached.format(number)
+		if fetched > now.Add(-binCacheTTL).Unix() && json.Unmarshal([]byte(raw), &cached) == nil {
+			cached.fitReply()
+			if cached.usable() {
+				return cached.format(number)
+			}
 		}
 		if _, err = b.db.Exec("DELETE FROM bin_cache WHERE bin=?", number); err != nil {
 			return "", errBinUnavailable
@@ -117,21 +142,21 @@ func (b *BinLookup) Query(args []string) (string, error) {
 	} else if err != sql.ErrNoRows {
 		return "", errBinUnavailable
 	}
-	if now.Before(b.failedUntil) {
+	if cooling, err := upstreamCooling(b.db, "bin_retry"); err != nil || cooling {
 		return "", errBinUnavailable
 	}
 	data, err := httpJSON(http.MethodGet, b.url+number, nil, map[string]string{"Accept-Version": "3"}, 6*time.Second)
 	var status *HTTPStatus
-	if err != nil && !(errors.As(err, &status) && status.Code == http.StatusNotFound) {
-		b.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
+	p := normalizeBin(data)
+	p.fitReply()
+	p.NotFound = errors.As(err, &status) && status.Code == http.StatusNotFound
+	if (err != nil && !p.NotFound) || !p.usable() {
+		if err := deferUpstream(b.db, "bin_retry", httpRetryDelay(err, 30*time.Second)); err != nil {
+			return "", errBinUnavailable
+		}
 		if status != nil && status.Code == 429 {
 			return "", errors.New("BIN 查询上游限流，请稍后再试。")
 		}
-		return "", errBinUnavailable
-	}
-	p := normalizeBin(data)
-	p.NotFound = err != nil
-	if !p.usable() {
 		return "", errBinUnavailable
 	}
 	encoded, err := json.Marshal(p)

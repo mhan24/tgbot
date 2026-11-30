@@ -66,7 +66,7 @@ func newAI(cfg map[string]string) *AI {
 		Model: get("AI_MODEL", defaultAIModel), TypesafeModel: get("TYPESAFE_MODEL", defaultTypesafeModel),
 		base: strings.TrimRight(get("AI_API_BASE", defaultAIBase), "/"), key: get("AI_API_KEY", ""),
 		exaKey: get("EXA_API_KEY", ""), typesafeKey: get("TYPESAFE_API_KEY", ""), system: get("AI_PROMPT", aiSystem),
-		searchURL: exaURL, judgeURL: typesafeURL, timeout: time.Duration(min(180, max(10, timeout))) * time.Second,
+		searchURL: exaURL, judgeURL: typesafeURL, timeout: time.Duration(timeout) * time.Second,
 	}
 }
 

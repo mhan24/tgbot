@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 )
 
 const maxAIImageBytes = 5 * 1024 * 1024
+const questionCooldown = 15 * time.Second
 
 type historyEntry struct {
 	id, thread   int64
@@ -49,24 +51,39 @@ func displayName(user M) string {
 	return name
 }
 
-func (c *ChatAI) Remember(message M) {
-	if !c.b.ai.Enabled() {
+func (c *ChatAI) remember(message M, edited bool) {
+	if !c.b.ai.Enabled() || num(obj(message["chat"])["id"]) != c.b.group {
+		return
+	}
+	id := num(message["message_id"])
+	index := slices.IndexFunc(c.recent, func(entry historyEntry) bool { return entry.id == id })
+	if edited && index < 0 {
 		return
 	}
 	sender := obj(message["from"])
 	text := strings.TrimSpace(str(message["text"]))
-	if num(obj(message["chat"])["id"]) != c.b.group || text == "" || strings.HasPrefix(text, "/") ||
+	if text == "" || strings.HasPrefix(text, "/") ||
 		message["sender_chat"] != nil || flag(sender["is_bot"]) || num(sender["id"]) == c.b.botID {
+		if index >= 0 {
+			c.recent = slices.Delete(c.recent, index, index+1)
+		}
 		return
 	}
-	id := num(message["message_id"])
-	if len(c.recent) > 0 && c.recent[len(c.recent)-1].id == id {
+	entry := historyEntry{id, num(message["message_thread_id"]), displayName(sender), clipRunes(text, 500)}
+	if index >= 0 {
+		if edited {
+			c.recent[index] = entry
+		}
 		return
 	}
-	c.recent = append(c.recent, historyEntry{id, num(message["message_thread_id"]), displayName(sender), clipRunes(text, 500)})
+	c.recent = append(c.recent, entry)
 	if len(c.recent) > 10 {
 		c.recent = c.recent[len(c.recent)-10:]
 	}
+}
+
+func (c *ChatAI) forget(id int64) {
+	c.recent = slices.DeleteFunc(c.recent, func(entry historyEntry) bool { return entry.id == id })
 }
 
 func aiImageID(message M) (string, bool) {
@@ -148,21 +165,21 @@ func (c *ChatAI) MentionQuestion(message M) (string, bool) {
 	var spans [][2]int
 	for _, raw := range entities {
 		e := obj(raw)
+		kind := str(e["type"])
+		if kind != "mention" && !(kind == "text_mention" && num(obj(e["user"])["id"]) == c.b.botID) {
+			continue
+		}
 		start, end, ok := entitySpan(text, num(e["offset"]), num(e["length"]))
 		if !ok {
 			continue
 		}
-		match := false
-		switch str(e["type"]) {
-		case "mention":
+		if kind == "mention" {
 			name, ok := strings.CutPrefix(text[start:end], "@")
-			match = ok && c.b.matchesUsername(name)
-		case "text_mention":
-			match = num(obj(e["user"])["id"]) == c.b.botID
+			if !ok || !c.b.matchesUsername(name) {
+				continue
+			}
 		}
-		if match {
-			spans = append(spans, [2]int{start, end})
-		}
+		spans = append(spans, [2]int{start, end})
 	}
 	if len(spans) == 0 {
 		return "", false
@@ -252,14 +269,7 @@ func (c *ChatAI) admit(uid int64) string {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.last) > 500 {
-		for key, last := range c.last {
-			if now.Sub(last) >= time.Hour {
-				delete(c.last, key)
-			}
-		}
-	}
-	if wait := 15*time.Second - now.Sub(c.last[uid]); wait > 0 {
+	if wait := questionCooldown - now.Sub(c.last[uid]); wait > 0 {
 		return fmt.Sprintf("提问太频繁，请 %d 秒后再试。", int(wait.Seconds())+1)
 	}
 	if c.running >= 8 {

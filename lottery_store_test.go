@@ -38,6 +38,33 @@ func testLotteryStore(t *testing.T, path string) *lotteryStore {
 	return store
 }
 
+func TestLatestLotteryUsesFirstPublication(t *testing.T) {
+	s := testLotteryStore(t, filepath.Join(t.TempDir(), "lottery.db"))
+	const chat = -99
+	var ids []int64
+	for source := int64(1); source <= 3; source++ {
+		draw, err := s.Create(chat, chat, source, "礼品", 1, 3000, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, draw.ID)
+	}
+	for _, change := range []struct{ id, old, card, at, latest int64 }{
+		{ids[1], 0, 50, 1000, ids[1]},
+		{ids[0], 0, 60, 1001, ids[0]},
+		{ids[1], 50, 70, 1002, ids[0]},
+		{ids[2], 0, 80, 1001, ids[2]},
+	} {
+		if err := s.ReplaceCard(chat, change.id, change.old, change.card, change.at); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Latest(chat)
+		if err != nil || got.ID != change.latest {
+			t.Fatalf("published card %d: latest draw = %d, want %d: %v", change.card, got.ID, change.latest, err)
+		}
+	}
+}
+
 func TestLotteryStoreReplayAndCardBinding(t *testing.T) {
 	s := testLotteryStore(t, filepath.Join(t.TempDir(), "lottery.db"))
 	const chat = -99

@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS lottery_known_members (chat INTEGER NOT NULL, uid INT
 const activityOpen = `state='open' AND awaiting=0 AND card>0 AND (deadline=0 OR deadline>?)
 	AND (target=0 OR entrants<target) AND (comment_target=0 OR comments<comment_target)`
 
+const activityStarted = `(CASE WHEN ` + lotteryCardChatSQL + `=chat THEN
+	coalesce((SELECT min(card) FROM lottery_card_changes WHERE lottery=lotteries.id AND chat=lotteries.chat),card)<?
+	ELSE published_at>0 AND published_at<=? END)`
+
 func (b *Bot) recordLotteryMessage(msg M) error {
 	user := obj(msg["from"])
 	uid, chat, id, at := num(user["id"]), num(obj(msg["chat"])["id"]), num(msg["message_id"]), num(msg["date"])
@@ -53,11 +57,10 @@ func (b *Bot) recordLotteryMessage(msg M) error {
 	err := b.db.QueryRow(`SELECT present FROM lottery_known_members WHERE chat=? AND uid=?
 		UNION ALL SELECT 1 FROM lottery_accounts WHERE chat=? AND uid=? LIMIT 1`, chat, uid, chat, uid).Scan(&present)
 	if errors.Is(err, sql.ErrNoRows) {
-		member, err := b.member(chat, uid)
+		present, err = b.activeMember(chat, uid)
 		if err != nil {
 			return err
 		}
-		present = active(member)
 	} else if err != nil {
 		return err
 	}
@@ -87,12 +90,12 @@ func (s *lotteryStore) recordActivity(chat, uid, msgID, at int64, text string) e
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO lottery_speakers(lottery,uid,messages)
-		SELECT id,?,1 FROM lotteries WHERE chat=? AND (CASE WHEN `+lotteryCardChatSQL+`=chat THEN card<? ELSE published_at>0 AND published_at<=? END) AND `+activityOpen+`
+		SELECT id,?,1 FROM lotteries WHERE chat=? AND `+activityStarted+` AND `+activityOpen+`
 		AND json_extract(options,'$.MinMessages')>0 ON CONFLICT(lottery,uid) DO UPDATE SET messages=messages+1`, uid, chat, msgID, at, at); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE lotteries SET comments=comments+1, shown_count=-1
-		WHERE chat=? AND (CASE WHEN `+lotteryCardChatSQL+`=chat THEN card<? ELSE published_at>0 AND published_at<=? END)
+		WHERE chat=? AND `+activityStarted+`
 		AND comment_target>0 AND `+activityOpen, chat, msgID, at, at); err != nil {
 		return err
 	}
@@ -220,11 +223,11 @@ func (b *Bot) lotteryActivityCallback(q M) error {
 	if !valid {
 		return b.lotteryReceipt(q, "请在已发布的抽奖卡片上操作。")
 	}
-	member, err := b.member(b.group, uid)
+	present, err := b.activeMember(b.group, uid)
 	if err != nil {
 		return b.lotteryReceipt(q, "暂时无法确认群成员身份，请稍后再试。")
 	}
-	if !active(member) {
+	if !present {
 		return b.lotteryReceipt(q, "只有本群成员可以使用积分。")
 	}
 	pending, err := b.verification.Pending(uid)
@@ -242,6 +245,7 @@ func (b *Bot) lotteryActivityCallback(q M) error {
 }
 
 func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
+	const ended = "这场抽奖的邀请已结束。"
 	isOwner := strings.HasPrefix(payload, "getref_")
 	if !isOwner && !strings.HasPrefix(payload, "ref_") {
 		return false, nil
@@ -263,14 +267,11 @@ func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
 		return true, err
 	}
 	if r.Card == 0 || r.State != "open" || r.Options.MinInvites <= 0 || lotteryDue(r, time.Now().Unix()) {
-		return reply("这场抽奖的邀请已结束。")
+		return reply(ended)
 	}
 	member, err := b.member(b.group, uid)
-	if err != nil {
-		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.Code != 400 || !strings.Contains(strings.ToLower(apiErr.Description), "user not found") {
-			return reply("暂时无法确认群成员身份，请稍后再试。")
-		}
+	if err != nil && !telegramErrorIs(err, 400, "user not found", "user_not_participant") {
+		return reply("暂时无法确认群成员身份，请稍后再试。")
 	}
 	if isOwner {
 		if !active(member) {
@@ -288,6 +289,9 @@ func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
 		if err != nil {
 			return true, err
 		}
+		if lotteryDue(r, time.Now().Unix()) {
+			return reply(ended)
+		}
 		return reply(fmt.Sprintf("抽奖 #%d：已邀请 %d/%d 位新成员。请把你的专属链接发给好友，好友需从链接申请入群并完成验证。\nhttps://t.me/%s?start=ref_%d_%d", id, invites, r.Options.MinInvites, b.username, id, uid))
 	}
 	inviter, err := strconv.ParseInt(parts[2], 10, 64)
@@ -297,11 +301,11 @@ func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
 	if active(member) || str(member["status"]) == "kicked" {
 		return reply("本次邀请只统计首次加入本群的新成员。")
 	}
-	origin, err := b.member(b.group, inviter)
+	inGroup, err := b.activeMember(b.group, inviter)
 	if err != nil {
 		return reply("暂时无法确认邀请人身份，请稍后再试。")
 	}
-	if !active(origin) {
+	if !inGroup {
 		return reply("邀请人已不在本群。")
 	}
 	pending, err := b.verification.Pending(inviter)
@@ -322,15 +326,23 @@ func (b *Bot) lotteryActivityStart(uid int64, payload string) (bool, error) {
 	if seen {
 		return reply("你已有本群的成员记录，本次邀请只统计新成员。")
 	}
+	if lotteryDue(r, time.Now().Unix()) {
+		return reply(ended)
+	}
 	link, err := b.lotteryGroupInvite(r)
 	if err != nil {
 		return true, err
+	}
+	now := time.Now().Unix()
+	if lotteryDue(r, now) {
+		// A newly created link is already recorded for revocation after the draw.
+		return reply(ended)
 	}
 	var boundLottery, boundInviter int64
 	err = b.db.QueryRow(`INSERT INTO lottery_referrals(chat,uid,lottery,inviter) VALUES(?,?,?,?)
 		ON CONFLICT(chat,uid) DO UPDATE SET lottery=excluded.lottery,inviter=excluded.inviter,requested=0
 		WHERE credited=0 AND NOT EXISTS(SELECT 1 FROM lotteries WHERE id=lottery_referrals.lottery AND `+activityOpen+`)
-		RETURNING lottery,inviter`, b.group, uid, id, inviter, time.Now().Unix()).Scan(&boundLottery, &boundInviter)
+		RETURNING lottery,inviter`, b.group, uid, id, inviter, now).Scan(&boundLottery, &boundInviter)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = b.db.QueryRow("SELECT lottery,inviter FROM lottery_referrals WHERE chat=? AND uid=?", b.group, uid).Scan(&boundLottery, &boundInviter)
 	}
@@ -358,9 +370,12 @@ func (b *Bot) lotteryGroupInvite(r lotteryRecord) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	link = str(obj(result)["invite_link"])
-	if !strings.HasPrefix(link, "https://t.me/") {
-		return "", errors.New("Telegram returned no group invite link")
+	invite := obj(result)
+	link = str(invite["invite_link"])
+	address := channelAddress.FindStringSubmatch(link)
+	if address == nil || address[2] == "" || invite["creates_join_request"] != true ||
+		invite["is_revoked"] != false || invite["is_primary"] != false {
+		return "", errors.New("Telegram did not confirm an active join-request invite link")
 	}
 	_, err = b.db.Exec("INSERT INTO lottery_invite_links(lottery,link) VALUES(?,?)", r.ID, link)
 	return link, err
@@ -432,24 +447,19 @@ func (b *Bot) closeLotteryInviteLinks() error {
 	if err != nil {
 		return err
 	}
-	_, err = b.call("revokeChatInviteLink", M{"chat_id": chat, "invite_link": link})
-	if err != nil {
-		var apiErr *APIError
-		wait := int64(60)
-		alreadyGone := false
-		if errors.As(err, &apiErr) {
-			description := strings.ToLower(apiErr.Description)
-			alreadyGone = apiErr.Code == 400 && (strings.Contains(description, "expired") || strings.Contains(description, "revoked") || strings.Contains(description, "invite_hash_invalid"))
-			wait = max(wait, int64(apiErr.RetryAfter))
-			if apiErr.Permanent() {
-				wait = 86400
-			}
+	result, err := b.call("revokeChatInviteLink", M{"chat_id": chat, "invite_link": link})
+	if err == nil && (str(obj(result)["invite_link"]) != link || !flag(obj(result)["is_revoked"])) {
+		err = errors.New("Telegram did not confirm revocation of the requested invite link")
+	}
+	if err != nil && !telegramErrorIs(err, 400, "invite_hash_expired", "invite_hash_invalid", "invite link is revoked", "invite link is expired") {
+		wait := time.Minute
+		if verificationPermanent(err) {
+			wait = 24 * time.Hour
 		}
-		if !alreadyGone {
-			log.Printf("postponed invite cleanup for lottery %d", id)
-			_, err = b.db.Exec("UPDATE lottery_invite_links SET revoke_after=? WHERE lottery=? AND link=?", now+wait, id, link)
-			return err
-		}
+		retryAt := time.Now().Add(telegramRetryDelay(err, wait)).Unix()
+		log.Printf("postponed invite cleanup for lottery %d", id)
+		_, err = b.db.Exec("UPDATE lottery_invite_links SET revoke_after=? WHERE lottery=? AND link=?", retryAt, id, link)
+		return err
 	}
 	_, err = b.db.Exec("DELETE FROM lottery_invite_links WHERE lottery=? AND link=?", id, link)
 	return err

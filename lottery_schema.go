@@ -33,6 +33,7 @@ const lotteryTable = `CREATE TABLE IF NOT EXISTS lotteries (
 
 const lotterySchema = `DROP INDEX IF EXISTS lottery_card;
 CREATE UNIQUE INDEX IF NOT EXISTS lottery_physical_card ON lotteries((` + lotteryCardChatSQL + `),card) WHERE card>0;
+CREATE INDEX IF NOT EXISTS lottery_latest ON lotteries(chat,published_at DESC,id DESC) WHERE card>0;
 CREATE INDEX IF NOT EXISTS lottery_open ON lotteries(chat, deadline) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS lottery_dirty ON lotteries(chat, id)
 	WHERE card = 0 OR shown_state != state OR shown_count != entrants;
@@ -144,6 +145,17 @@ func newLotteryStore(db *sql.DB) (*lotteryStore, error) {
 		return nil, err
 	}
 	if _, err = tx.Exec(lotteryPinSchema); err != nil {
+		return nil, err
+	}
+	// Pin delivery and per-draw speaking thresholds only operate during registration.
+	if _, err = tx.Exec(`CREATE TRIGGER IF NOT EXISTS lottery_clear_closed_work AFTER UPDATE OF state ON lotteries
+		WHEN OLD.state='open' AND NEW.state!='open'
+		BEGIN
+			DELETE FROM lottery_speakers WHERE lottery=NEW.id;
+			DELETE FROM lottery_pins WHERE lottery=NEW.id;
+		END;
+		DELETE FROM lottery_speakers WHERE EXISTS(SELECT 1 FROM lotteries WHERE id=lottery_speakers.lottery AND state!='open');
+		DELETE FROM lottery_pins WHERE EXISTS(SELECT 1 FROM lotteries WHERE id=lottery_pins.lottery AND state!='open');`); err != nil {
 		return nil, err
 	}
 	var hasAvatarChecks bool

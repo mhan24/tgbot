@@ -6,16 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-sqlite3"
 	"golang.org/x/term"
 )
 
 const databasePath = "/var/lib/tgbot/bot.sqlite3"
+
+const (
+	minVerifySeconds, maxVerifySeconds = 30, 300
+	minAISeconds, maxAISeconds         = 10, 180
+	minAdThreshold, maxAdThreshold     = 0.5, 0.99
+)
 
 var setupKeys = []string{"TELEGRAM_BOT_TOKEN", "GROUP_ID", "CHANNEL_ID", "TELEGRAM_CHANNEL", "TURNSTILE_URL", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"}
 
@@ -46,6 +54,8 @@ func openDB(path string, readonly bool) (*sql.DB, error) {
 	} else {
 		query.Set("_journal_mode", "WAL")
 		query.Set("_synchronous", "NORMAL")
+		// Explicit transactions on the writable pool read and then update shared state.
+		query.Set("_txlock", "immediate")
 	}
 	file.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite3", file.String())
@@ -109,6 +119,27 @@ func configuredChats(cfg map[string]string) (int64, int64, error) {
 	return group, channel, nil
 }
 
+func validateNumericSettings(cfg map[string]string) error {
+	for _, setting := range []struct {
+		key      string
+		min, max int
+	}{{"VERIFY_SECONDS", minVerifySeconds, maxVerifySeconds}, {"AI_TIMEOUT", minAISeconds, maxAISeconds}} {
+		if raw := cfg[setting.key]; raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < setting.min || n > setting.max {
+				return fmt.Errorf("%s 需要填写 %d 到 %d 之间的整数秒数", setting.key, setting.min, setting.max)
+			}
+		}
+	}
+	if raw := cfg["AD_THRESHOLD"]; raw != "" {
+		p, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(p >= minAdThreshold && p <= maxAdThreshold) {
+			return fmt.Errorf("AD_THRESHOLD 需要填写 %g 到 %g 之间的数值", minAdThreshold, maxAdThreshold)
+		}
+	}
+	return nil
+}
+
 // Verification rows and moderation warnings are local to one managed group.
 // Older databases have a start time and the original GROUP_ID in settings.
 func checkDatabaseOwner(db interface{ QueryRow(string, ...any) *sql.Row }, group, bot int64) error {
@@ -131,6 +162,38 @@ func checkDatabaseOwner(db interface{ QueryRow(string, ...any) *sql.Row }, group
 		return fmt.Errorf("此数据库属于机器人 %d，请为其他机器人使用独立的数据目录", storedBot)
 	}
 	return nil
+}
+
+func (b *Bot) bindPollingIdentity() (int64, error) {
+	if b.botID <= 0 {
+		return 0, errors.New("missing Telegram bot identity")
+	}
+	tx, err := b.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	current, err := readSettings(tx)
+	if err != nil {
+		return 0, err
+	}
+	if !maps.Equal(current, b.cfg) {
+		return 0, errors.New("启动期间配置已修改，请重新启动机器人以加载新配置")
+	}
+	if err := checkDatabaseOwner(tx, b.group, b.botID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?),('managed_bot',?)", time.Now().Unix(), b.group, b.botID); err != nil {
+		return 0, err
+	}
+	if err := b.refreshLotteryCardSettings(tx); err != nil {
+		return 0, err
+	}
+	var started int64
+	if err := tx.QueryRow("SELECT value FROM meta WHERE key='start_time'").Scan(&started); err != nil {
+		return 0, err
+	}
+	return started, tx.Commit()
 }
 
 func configure(db *sql.DB, keys []string, input *os.File, output io.Writer) error {
@@ -223,6 +286,9 @@ func saveSettings(db *sql.DB, changes map[string]string, output io.Writer) error
 	// configure session may have saved changes while this user was typing.
 	current, err := readSettings(tx)
 	if err != nil {
+		return err
+	}
+	if err := validateNumericSettings(current); err != nil {
 		return err
 	}
 	if current["GROUP_ID"] != "" && current["CHANNEL_ID"] != "" {

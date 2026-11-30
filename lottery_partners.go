@@ -35,6 +35,25 @@ CREATE TABLE IF NOT EXISTS lottery_partners (
 	PRIMARY KEY(lottery,chat)
 );
 CREATE INDEX IF NOT EXISTS lottery_partner_queue ON lottery_partners(retry_at,lottery) WHERE decision='yes' AND done=0;
+CREATE TABLE IF NOT EXISTS lottery_card_changes (
+	lottery INTEGER NOT NULL REFERENCES lotteries(id), chat INTEGER NOT NULL,
+	card INTEGER NOT NULL, replacement INTEGER NOT NULL,
+	PRIMARY KEY(lottery,chat,replacement)
+);
+CREATE TRIGGER IF NOT EXISTS lottery_replaced_anchor AFTER UPDATE OF card ON lotteries
+WHEN NEW.state='open' AND OLD.card>0 AND NEW.card>OLD.card
+BEGIN
+	INSERT OR IGNORE INTO lottery_card_changes SELECT id,` + lotteryCardChatSQL + `,OLD.card,NEW.card FROM lotteries WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS lottery_replaced_copy AFTER UPDATE OF card ON lottery_partners
+WHEN NEW.decision='yes' AND OLD.card>0 AND NEW.card>OLD.card AND EXISTS(
+	SELECT 1 FROM lotteries WHERE id=NEW.lottery AND state='open')
+BEGIN
+	INSERT OR IGNORE INTO lottery_card_changes VALUES(NEW.lottery,NEW.chat,OLD.card,NEW.card);
+END;
+CREATE TRIGGER IF NOT EXISTS lottery_clear_card_changes AFTER UPDATE OF state ON lotteries
+WHEN OLD.state='open' AND NEW.state!='open'
+BEGIN DELETE FROM lottery_card_changes WHERE lottery=NEW.id; END;
 CREATE TRIGGER IF NOT EXISTS lottery_partner_notice AFTER UPDATE OF card,problem ON lottery_partners
 WHEN (OLD.card=0)!=(NEW.card=0) OR OLD.problem!=NEW.problem
 BEGIN UPDATE lottery_signings SET revision=revision+1 WHERE lottery=NEW.lottery; END;
@@ -46,8 +65,8 @@ BEGIN
 END;
 `
 
-func (b *Bot) partnerChat(ref any) (M, error) {
-	chat, err := b.lotteryPublishChat(ref, "")
+func (b *Bot) partnerChat(ref any, pin bool) (M, error) {
+	chat, err := b.lotteryPublishChat(ref, "", pin)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +88,7 @@ func (b *Bot) resolveLotteryPartners(value string) ([]int64, error) {
 		if err != nil {
 			return nil, err
 		}
-		chat, err := b.partnerChat(ref)
+		chat, err := b.partnerChat(ref, false)
 		if err != nil {
 			return nil, err
 		}
@@ -164,16 +183,21 @@ func (b *Bot) partnerStart(msg M, payload string) error {
 	if !isAdmin(member) {
 		return b.lotteryReply(uid, "只有这个目标群或频道的管理员可以查看和签署。")
 	}
-	target, err := b.partnerChat(p.chat)
-	if err != nil {
-		return b.lotteryReply(uid, html.EscapeString(err.Error()))
-	}
 	r, err := b.lotteries.Get(b.group, p.lottery)
 	if err != nil {
 		return err
 	}
-	title := html.EscapeString(str(target["title"]))
-	text := fmt.Sprintf("<b>联合发布会签</b>\n目标：%s（%d）\n主群：%s（%d）\n\n%s", title, p.chat, html.EscapeString(b.groupLabel), b.group, lotteryText(r))
+	target, rightsErr := b.partnerChat(p.chat, r.Options.Pin)
+	label := strconv.FormatInt(p.chat, 10)
+	if title := str(target["title"]); title != "" {
+		label = fmt.Sprintf("%s（%d）", html.EscapeString(title), p.chat)
+	}
+	text := fmt.Sprintf("<b>联合发布会签</b>\n目标：%s\n主群：%s（%d）\n\n%s", label, html.EscapeString(b.groupLabel), b.group, lotteryText(r))
+	if r.Keyword != "" {
+		text += "\n报名口令：<code>" + html.EscapeString(r.Keyword) + "</code>"
+	} else {
+		text += "\n报名方式：点击报名按钮。"
+	}
 	text += "\n发布位置：" + lotteryPartnerList(r.publicationTargets())
 	if r.Options.Pin {
 		text += "\n报名卡发布后会在所选位置置顶。"
@@ -182,7 +206,16 @@ func (b *Bot) partnerStart(msg M, payload string) error {
 		text += fmt.Sprintf("\n报名卡发布 %d 分钟后开奖。", p.duration/60)
 	}
 	text += "\n\n同意后，机器人会在这里发布报名卡，并在开奖时发消息公布结果。任何一方拒绝都会取消本场抽奖。"
-	_, err = b.send(uid, text, M{"reply_markup": M{"inline_keyboard": [][]M{{{"text": "同意联合发布", "callback_data": "sign:yes:" + token}, {"text": "拒绝发布", "callback_data": "sign:no:" + token}}}}})
+	var buttons []M
+	if rightsErr != nil {
+		text += "\n" + html.EscapeString(rightsErr.Error())
+	} else if canAuthorizeLottery(member, target["type"] == "channel", r.Options.Pin) {
+		buttons = append(buttons, M{"text": "同意联合发布", "callback_data": "sign:yes:" + token})
+	} else {
+		text += "\n你的账号缺少本场所需的发布或置顶权限。"
+	}
+	buttons = append(buttons, M{"text": "拒绝发布", "callback_data": "sign:no:" + token})
+	_, err = b.send(uid, text, M{"reply_markup": M{"inline_keyboard": [][]M{buttons}}})
 	return err
 }
 
@@ -223,21 +256,16 @@ func (b *Bot) partnerCallback(q M) error {
 	}
 	// A removed bot can still accept a refusal. Consent requires current posting rights.
 	if data[1] == "yes" {
-		target, err := b.partnerChat(p.chat)
-		if err != nil {
-			return b.lotteryReceipt(q, err.Error())
-		}
 		r, err := b.lotteries.Get(b.group, p.lottery)
 		if err != nil {
 			return err
 		}
+		target, err := b.partnerChat(p.chat, r.Options.Pin)
+		if err != nil {
+			return b.lotteryReceipt(q, err.Error())
+		}
 		if !canAuthorizeLottery(member, target["type"] == "channel", r.Options.Pin) {
 			return b.lotteryReceipt(q, "请由有权发布本场报名卡的管理员签署。若选择置顶，还需要该群的置顶权限或频道的编辑消息权限。")
-		}
-		if r.Options.Pin {
-			if err = b.validateLotteryPin(p.chat); err != nil {
-				return b.lotteryReceipt(q, err.Error())
-			}
 		}
 	}
 	err = b.lotteries.signPartner(b.group, p, data[2], uid, data[1], time.Now().Unix())
@@ -396,7 +424,7 @@ func (b *Bot) syncPartnerCards(r lotteryRecord, now int64) error {
 					wait = max(wait, 300)
 				}
 				retryAt := time.Now().Unix() + int64(wait)
-				if api.Code == 429 {
+				if api.chatUnavailable() || api.Code == 429 {
 					err = b.lotteries.delayCards(p.chat, retryAt)
 				}
 				_, saveErr := b.db.Exec("UPDATE lottery_partners SET retry_at=?,problem=1 WHERE lottery=? AND chat=?", retryAt, r.ID, p.chat)
@@ -425,7 +453,24 @@ func (b *Bot) syncPartnerNotice(r lotteryRecord) error {
 		return err
 	}
 	_, err = b.call("editMessageText", M{"chat_id": r.SourceChat, "message_id": prompt, "text": body, "link_preview_options": M{"is_disabled": true}})
-	if err != nil && !telegramEditError(err, "message is not modified", "message to edit not found", "message can't be edited") {
+	if telegramEditError(err, "message to edit not found", "message can't be edited") {
+		if r.Awaiting {
+			// Until all targets sign, this notice carries the creator's only signing links.
+			var result any
+			result, err = b.call("sendMessage", M{"chat_id": r.SourceChat, "text": body, "link_preview_options": M{"is_disabled": true},
+				"reply_parameters": M{"message_id": r.Source, "allow_sending_without_reply": true}})
+			if err == nil {
+				message := obj(result)
+				prompt = num(message["message_id"])
+				if prompt <= 0 || message["chat"] != nil && num(obj(message["chat"])["id"]) != r.SourceChat {
+					return errors.New("Telegram returned an invalid signing notice receipt")
+				}
+			}
+		} else {
+			err = nil
+		}
+	}
+	if err != nil && !telegramEditError(err, "message is not modified") {
 		var api *APIError
 		if !errors.As(err, &api) {
 			return err
@@ -433,11 +478,14 @@ func (b *Bot) syncPartnerNotice(r lotteryRecord) error {
 		if api.Code == 429 {
 			return b.lotteries.delayCards(r.SourceChat, time.Now().Add(telegramRetryDelay(err, 5*time.Second)).Unix())
 		}
-		if api.Code != 403 {
+		if !api.chatUnavailable() {
 			return err
 		}
+		if r.Awaiting {
+			return b.lotteries.delayCards(r.SourceChat, time.Now().Add(telegramRetryDelay(err, 5*time.Minute)).Unix())
+		}
 	}
-	_, err = b.db.Exec("UPDATE lottery_signings SET shown=?,shown_state=? WHERE lottery=?", rev, r.State, r.ID)
+	_, err = b.db.Exec("UPDATE lottery_signings SET preview=?,shown=?,shown_state=? WHERE lottery=?", prompt, rev, r.State, r.ID)
 	return err
 }
 

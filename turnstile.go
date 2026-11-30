@@ -134,11 +134,12 @@ func mathQuestion(token string, uid int64, nonce string) (string, int) {
 type verificationHTTP struct {
 	path, host, page, token, secret, siteverify string
 	client                                      *http.Client
+	verification                                *Verification
 	complete                                    func(int64, string) (int, string)
 	slots                                       chan struct{}
 }
 
-func newTurnstileHandler(cfg map[string]string, complete func(int64, string) (int, string)) (http.Handler, error) {
+func newTurnstileHandler(cfg map[string]string, verification *Verification, complete func(int64, string) (int, string)) (http.Handler, error) {
 	if err := validateTurnstile(cfg); err != nil {
 		return nil, err
 	}
@@ -150,7 +151,7 @@ func newTurnstileHandler(cfg map[string]string, complete func(int64, string) (in
 	return &verificationHTTP{path: path, host: strings.ToLower(target.Hostname()),
 		page:  strings.ReplaceAll(verificationPage, "__SITE_KEY__", html.EscapeString(cfg["TURNSTILE_SITE_KEY"])),
 		token: cfg["TELEGRAM_BOT_TOKEN"], secret: cfg["TURNSTILE_SECRET_KEY"], siteverify: cfSiteverify,
-		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: sameOriginRedirect}, complete: complete, slots: make(chan struct{}, 24)}, nil
+		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: sameOriginRedirect}, verification: verification, complete: complete, slots: make(chan struct{}, 24)}, nil
 }
 
 func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -221,6 +222,14 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 	uid, ok := telegramWebUser(initData, h.token, time.Now())
 	if !ok {
 		return 401, "message", "Telegram 身份验证已失效，请从机器人私聊重新打开。"
+	}
+	row, err := h.verification.row(uid)
+	if err != nil {
+		log.Printf("verification lookup uid=%d: %v", uid, err)
+		return 503, "message", "暂时无法读取验证状态，请稍后重试。"
+	}
+	if status, msg := row.challengeStatus(challenge); status != 0 {
+		return status, "message", msg
 	}
 	question, expected := mathQuestion(h.token, uid, challenge)
 	if payload["operation"] == "question" {

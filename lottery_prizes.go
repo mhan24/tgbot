@@ -17,6 +17,15 @@ type lotteryPrize struct {
 	Count int
 }
 
+func splitLotteryPrize(line string) (name, count string, found bool) {
+	i := strings.LastIndexAny(line, "×*")
+	if i < 0 {
+		return "", "", false
+	}
+	_, size := utf8.DecodeRuneInString(line[i:])
+	return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+size:]), true
+}
+
 func parseLotteryPrizes(value string) ([]lotteryPrize, error) {
 	var prizes []lotteryPrize
 	seen := map[string]bool{}
@@ -25,16 +34,14 @@ func parseLotteryPrizes(value string) ([]lotteryPrize, error) {
 		if line == "" {
 			continue
 		}
-		i := strings.LastIndexAny(line, "×*")
-		if i < 0 {
+		name, quantity, found := splitLotteryPrize(line)
+		if !found {
 			return nil, errors.New("请每行填写一种奖品和数量，例如「月卡 × 2」。")
 		}
-		_, size := utf8.DecodeRuneInString(line[i:])
-		name := strings.TrimSpace(line[:i])
 		if name == "" || utf8.RuneCountInString(name) > 40 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 			return nil, errors.New("每种奖品名称请填写 1 到 40 个字。")
 		}
-		count, err := lotterySlots(strings.TrimSpace(line[i+size:]))
+		count, err := lotterySlots(quantity)
 		if err != nil {
 			return nil, errors.New("每种奖品数量请填写 1 到 20 之间的整数。")
 		}
@@ -44,7 +51,7 @@ func parseLotteryPrizes(value string) ([]lotteryPrize, error) {
 		seen[name] = true
 		prizes = append(prizes, lotteryPrize{name, count})
 	}
-	if len(prizes) == 0 || lotteryPrizeSlots(prizes) > 20 {
+	if lotteryPrizeSlots(prizes) == 0 {
 		return nil, errors.New("每场抽奖的奖品总数为 1 到 20 份。")
 	}
 	return prizes, nil
@@ -53,6 +60,9 @@ func parseLotteryPrizes(value string) ([]lotteryPrize, error) {
 func lotteryPrizeSlots(prizes []lotteryPrize) int {
 	n := 0
 	for _, prize := range prizes {
+		if prize.Count < 1 || prize.Count > 20-n {
+			return 0
+		}
 		n += prize.Count
 	}
 	return n
@@ -76,11 +86,11 @@ type lotteryWeightGroup struct {
 // Entries with the same boost count share a range. Only the total and a scratch
 // value are expanded to arbitrary precision, even if thousands of people spent points.
 func eligibleLotteryTickets(tx *sql.Tx, r lotteryRecord) ([]int64, error) {
-	rows, err := tx.Query(`SELECT c.has_photo, e.ticket, COALESCE(w.boosts,0), CASE WHEN w.boosts IS NULL THEN 0 ELSE (
+	rows, err := tx.Query(`SELECT c.has_photo, e.ticket, COALESCE(w.boosts,0), CASE WHEN ?1 AND c.has_photo THEN (
 		SELECT count(*) FROM lottery_point_spends p WHERE p.lottery=e.lottery AND p.uid=e.uid
-	) END FROM lottery_entries e LEFT JOIN lottery_avatar_checks c ON c.lottery=e.lottery AND c.uid=e.uid
-		LEFT JOIN lottery_entry_weights w ON w.lottery=e.lottery AND w.uid=e.uid AND ?
-		WHERE e.lottery=? ORDER BY e.ticket`, r.Options.PointCost > 0, r.ID)
+	) ELSE 0 END FROM lottery_entries e LEFT JOIN lottery_avatar_checks c ON c.lottery=e.lottery AND c.uid=e.uid
+		LEFT JOIN lottery_entry_weights w ON w.lottery=e.lottery AND w.uid=e.uid AND ?1
+		WHERE e.lottery=?2 ORDER BY e.ticket`, r.Options.PointCost > 0, r.ID)
 	if err != nil {
 		return nil, err
 	}

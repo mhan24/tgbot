@@ -10,8 +10,8 @@ import (
 )
 
 type lotteryTarget struct {
-	ID                     int64
-	Title, Username, Label string
+	ID    int64
+	Label string
 }
 
 var telegramTargetName = regexp.MustCompile(`^[A-Za-z0-9_]{1,32}$`)
@@ -109,7 +109,7 @@ func (b *Bot) lotteryInviteChat(invite lotteryInvite, kind string) (M, error) {
 	return nil, errors.New("无法从这个邀请链接确认目标。请复制目标中的消息链接（t.me/c/…），或发送数字 ID。频道也可以转发一条原文。")
 }
 
-func (b *Bot) lotteryPublishChat(ref any, kind string) (M, error) {
+func (b *Bot) lotteryPublishChat(ref any, kind string, pin bool) (M, error) {
 	var chat M
 	if invite, ok := ref.(lotteryInvite); ok {
 		var err error
@@ -145,6 +145,11 @@ func (b *Bot) lotteryPublishChat(ref any, kind string) (M, error) {
 	if typ == "channel" && bot["status"] != "creator" && !flag(bot["can_post_messages"]) {
 		return nil, fmt.Errorf("请给机器人在频道 %d 的发布消息权限。", id)
 	}
+	if pin {
+		if err := lotteryPinPermission(id, typ, bot); err != nil {
+			return nil, err
+		}
+	}
 	return chat, nil
 }
 
@@ -153,20 +158,19 @@ func (b *Bot) resolveLotteryTarget(value, kind string) (lotteryTarget, error) {
 	if err != nil {
 		return lotteryTarget{}, err
 	}
-	chat, err := b.lotteryPublishChat(ref, kind)
+	chat, err := b.lotteryPublishChat(ref, kind, false)
 	if err != nil {
 		return lotteryTarget{}, err
 	}
-	target := lotteryTarget{ID: num(chat["id"]), Title: str(chat["title"]), Username: str(chat["username"])}
-	address := strconv.FormatInt(target.ID, 10)
-	if target.Username != "" {
-		address = "@" + target.Username
+	id := num(chat["id"])
+	label := strconv.FormatInt(id, 10)
+	if name := str(chat["username"]); name != "" {
+		label = "@" + name
 	}
-	target.Label = address
-	if target.Title != "" {
-		target.Label = target.Title + "（" + address + "）"
+	if title := str(chat["title"]); title != "" {
+		label = title + "（" + label + "）"
 	}
-	return target, nil
+	return lotteryTarget{ID: id, Label: label}, nil
 }
 
 func lotteryForwardedTarget(msg M, kind string) (string, bool) {

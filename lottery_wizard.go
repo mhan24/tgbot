@@ -142,7 +142,9 @@ func (b *Bot) draftInput(msg M, private bool) (bool, error) {
 		return false, nil
 	}
 	value := strings.TrimSpace(str(msg["text"]))
-	if value == "" && msg["text"] == nil && d.Step != "pubgroup" && d.Step != "pubchannel" {
+	// A forwarded post can identify a publishing destination even if an inline bot wrote its text.
+	targetPost := msg["forward_origin"] != nil && (d.Step == "pubgroup" || d.Step == "pubchannel")
+	if !targetPost && (msg["text"] == nil || msg["via_bot"] != nil) {
 		return false, nil
 	}
 	next := d
@@ -241,14 +243,11 @@ func isLotteryPrizeList(value string) bool {
 	if strings.Contains(value, "\n") {
 		return true
 	}
-	_, count, found := strings.Cut(value, "×")
-	if !found {
-		_, count, found = strings.Cut(value, "*")
-	}
+	_, count, found := splitLotteryPrize(value)
 	if !found {
 		return false
 	}
-	_, err := strconv.Atoi(strings.TrimSpace(count))
+	_, err := strconv.Atoi(count)
 	return err == nil
 }
 
@@ -428,8 +427,7 @@ func lotteryNumber(value string, low, high int) (int, error) {
 
 func (b *Bot) closeDraftPrompt(d lotteryDraft, text string) error {
 	_, err := b.call("editMessageText", M{"chat_id": d.Chat, "message_id": d.Prompt, "text": text})
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Code == 400 && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified") {
+	if telegramEditError(err, "message is not modified") {
 		return nil
 	}
 	return err

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -9,12 +10,32 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
 )
 
 const usage = "用法: tgbot [--configure [KEY ...] | --check | --update-commands | --healthcheck]"
+
+func checkDatabase(db *sql.DB) error {
+	var result string
+	if err := db.QueryRow("PRAGMA quick_check(1)").Scan(&result); err != nil {
+		return err
+	}
+	if result != "ok" {
+		return errors.New("SQLite 完整性检查失败")
+	}
+	var table string
+	err := db.QueryRow(`SELECT "table" FROM pragma_foreign_key_check LIMIT 1`).Scan(&table)
+	if errors.Is(err, sql.ErrNoRows) {
+		return checkVerificationSchema(db)
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("SQLite 表 %s 存在失去关联记录的外键", table)
+}
 
 func healthcheck(path string) error {
 	db, err := openDB(path, true)
@@ -63,6 +84,20 @@ func runCLI(path string, args []string) error {
 	default:
 		return errors.New(usage)
 	}
+	if mode == "" {
+		// The event loop and its moderation jobs have one owner per data volume.
+		dir, err := os.Open(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return errors.New("此数据目录已有机器人进程在运行")
+			}
+			return fmt.Errorf("无法锁定机器人数据目录: %w", err)
+		}
+	}
 	db, err := openDB(path, mode == "--check" || mode == "--update-commands")
 	if err != nil {
 		return err
@@ -96,7 +131,7 @@ func runCLI(path string, args []string) error {
 		return updateCommands(b.api, group)
 	}
 	if mode == "--check" {
-		if err := checkVerificationSchema(db); err != nil {
+		if err := checkDatabase(db); err != nil {
 			return err
 		}
 	}

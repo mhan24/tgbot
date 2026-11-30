@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,6 +17,9 @@ import (
 )
 
 func newBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error) {
+	if err := saveSettings(db, cfg, io.Discard); err != nil {
+		return nil, err
+	}
 	b, err := configuredBot(db, cfg, api)
 	if err != nil {
 		return nil, err
@@ -102,7 +106,7 @@ func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
 		json.NewEncoder(w).Encode(M{"success": true, "hostname": "verify.example", "action": "group_join", "cdata": record.nonce})
 	}))
 	defer cf.Close()
-	handler, err := newTurnstileHandler(b.cfg, b.submitCompletion)
+	handler, err := newTurnstileHandler(b.cfg, b.verification, b.submitCompletion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +245,7 @@ func (a *identityTelegram) Call(method string, p M) (any, error) {
 		if num(p["chat_id"]) == -1001 {
 			return M{"type": a.groupType}, nil
 		}
-		return M{"type": a.channelType}, nil
+		return M{"id": p["chat_id"], "type": a.channelType, "username": "channel", "active_usernames": []any{"other_alias"}}, nil
 	case "getChatMember":
 		return M{"status": "creator"}, nil
 	}
@@ -255,7 +259,7 @@ func TestDatabaseBoundToTelegramIdentity(t *testing.T) {
 	if err := b.identifyBot(); err != nil {
 		t.Fatal(err)
 	}
-	if name, elsewhere := b.commandName(M{"text": "/help@Shop_Bot"}); elsewhere || name != "/help" {
+	if name, elsewhere := b.commandName(M{"text": "\u3000/help@Shop_Bot\u00a0extra"}); elsewhere || name != "/help" {
 		t.Fatal("ignored a command addressed to an active username")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -281,6 +285,23 @@ func TestDatabaseBoundToTelegramIdentity(t *testing.T) {
 	var preserved bool
 	if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=-77)").Scan(&preserved); err != nil || !preserved {
 		t.Fatal("wrong bot changed stored data during startup", err)
+	}
+}
+
+func TestPreflightChecksPublicSubscriptionLink(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	b.api = &identityTelegram{f.api, "supergroup", "channel", M{"url": ""}}
+	for _, address := range []string{"@CHANNEL", "@Other_Alias", "", "https://t.me/+fixture", "@different_channel"} {
+		b.channelURL = channelLink(address)
+		err := b.identify()
+		if address == "@different_channel" {
+			if err == nil || !strings.Contains(err.Error(), "TELEGRAM_CHANNEL") {
+				t.Fatal("preflight accepted a link to a different channel", err)
+			}
+		} else if err != nil {
+			t.Fatalf("valid subscription link %q: %v", address, err)
+		}
 	}
 }
 
@@ -377,6 +398,37 @@ func TestSQLiteBusyDoesNotAbandonAdmission(t *testing.T) {
 	}
 	if err := f.v.b.checkpoint(update, 0); err != nil || f.row(42) == nil || len(f.api.requests["sendMessage"]) != 1 {
 		t.Fatal("admission did not recover", err)
+	}
+}
+
+func TestAdmissionLookupOutageDoesNotAcknowledgeJoin(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	user := M{"id": 42}
+	for index, update := range []M{
+		{"chat_member": M{"chat": M{"id": b.group}, "old_chat_member": M{"status": "left"}, "new_chat_member": M{"status": "member", "user": user}}},
+		{"message": M{"chat": M{"id": b.group}, "from": user, "new_chat_members": []any{user}}},
+	} {
+		id := index + 1
+		update["update_id"] = id
+		f.api.groupLookupErr = &APIError{Method: "getChatMember", Code: 503}
+		for range 6 {
+			if err := b.checkpoint(update, 0); err == nil {
+				t.Fatal("marked an unverified admission processed during the outage")
+			}
+		}
+		var seen bool
+		if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM processed WHERE id=?)", id).Scan(&seen); err != nil || seen {
+			t.Fatal("join was acknowledged", seen, err)
+		}
+		f.api.groupLookupErr = nil
+		if err := b.checkpoint(update, 0); err != nil {
+			t.Fatal(err)
+		}
+		if row := f.row(42); row == nil || !row.sent {
+			t.Fatal("recovered join did not receive a verification card")
+		}
+		f.exec("DELETE FROM verification")
 	}
 }
 
@@ -490,4 +542,82 @@ func TestMaintenanceRunsBetweenSlowUpdates(t *testing.T) {
 			t.Fatal("batch incomplete", err)
 		}
 	})
+}
+
+func TestMaintenanceExpiresOnlyElapsedUserCooldowns(t *testing.T) {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	now := time.Now()
+	for uid := int64(10); uid < 610; uid++ {
+		b.toolLast[uid] = now.Add(-4 * time.Second)
+		b.chatAI.last[uid] = now.Add(-16 * time.Second)
+	}
+	b.toolLast[1], b.chatAI.last[1] = now, now
+	b.maintenance()
+	if len(b.toolLast) != 1 || len(b.chatAI.last) != 1 || b.toolLast[1] != now || b.chatAI.last[1] != now {
+		t.Fatalf("remaining cooldowns: tools=%d questions=%d", len(b.toolLast), len(b.chatAI.last))
+	}
+}
+
+func TestForwardedCommandsPreserveWarnings(t *testing.T) {
+	f := newLotteryChatTest(t)
+	if _, err := f.b.db.Exec("INSERT INTO ad_warnings(uid,count,at) VALUES(42,2,0)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []M{{"id": 1, "type": "private"}, {"id": f.b.group, "type": "supergroup"}} {
+		for _, origin := range []M{{"forward_origin": M{"type": "hidden_user"}}, {"forward_date": 1}, {"is_automatic_forward": true}} {
+			msg := M{"chat": chat, "from": M{"id": 1}, "message_id": 1000 + f.seq, "text": "/clearwarn all"}
+			for key, value := range origin {
+				msg[key] = value
+			}
+			f.route(M{"message": msg})
+			var count int
+			if err := f.b.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=42").Scan(&count); err != nil || count != 2 {
+				t.Fatalf("forwarded command changed warnings (%v, %v): count=%d err=%v", chat["type"], origin, count, err)
+			}
+		}
+	}
+	f.command(1, 1, "/clearwarn all")
+	var rows int
+	if err := f.b.db.QueryRow("SELECT count(*) FROM ad_warnings").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("direct command left %d rows: %v", rows, err)
+	}
+}
+
+func TestInlineBotMessagesLeaveAdminDraftAlone(t *testing.T) {
+	f := newLotteryChatTest(t)
+	for _, chat := range []M{{"id": 1, "type": "private"}, {"id": f.b.group, "type": "supergroup"}} {
+		id := num(chat["id"])
+		f.command(1, id, "/create")
+		draft, err := f.b.lotteries.Draft(id, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{"/cancel", "内联结果"} {
+			f.route(M{"message": M{"message_id": 1000 + f.seq, "chat": chat, "from": M{"id": 1}, "text": text,
+				"via_bot": M{"id": 99, "is_bot": true}, "reply_to_message": M{"message_id": draft.Prompt, "from": M{"id": f.b.botID}},
+			}})
+			got, err := f.b.lotteries.Draft(id, 1)
+			if err != nil || got.Step != "prize" || got.Prompt != draft.Prompt {
+				t.Errorf("%s inline result %q changed draft: step=%q prompt=%d err=%v", chat["type"], text, got.Step, got.Prompt, err)
+			}
+		}
+		f.wizardReply(1, id, draft.Prompt, "月卡")
+		got, err := f.b.lotteries.Draft(id, 1)
+		if err != nil || got.Step != "slots" || got.Prize != "月卡" {
+			t.Fatalf("direct reply did not advance the draft: %+v, %v", got, err)
+		}
+	}
+}
+
+func TestHelpExplainsWhitelistWithoutClassifier(t *testing.T) {
+	f := makeVerificationFixture(t)
+	for _, key := range []string{"", "fixture"} {
+		f.v.b.ai.typesafeKey = key
+		help := f.v.b.helpText()
+		if !strings.Contains(help, "/whitelist") || !strings.Contains(help, "简介") || !strings.Contains(help, "/clearwarn") ||
+			strings.Contains(help, "累计 3 次") != (key != "") {
+			t.Errorf("moderation help disagrees with enabled features (classifier=%t)", key != "")
+		}
+	}
 }

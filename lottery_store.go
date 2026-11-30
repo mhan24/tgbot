@@ -49,7 +49,7 @@ func (s *lotteryStore) Get(chat, id int64) (lotteryRecord, error) {
 }
 
 func (s *lotteryStore) Latest(chat int64) (lotteryRecord, error) {
-	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND card>0 ORDER BY id DESC LIMIT 1", chat))
+	return scanLottery(s.db.QueryRow(lotterySelect+"WHERE chat=? AND card>0 ORDER BY published_at DESC,id DESC LIMIT 1", chat))
 }
 
 func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
@@ -60,9 +60,13 @@ func (s *lotteryStore) ByCard(chat, card int64) (lotteryRecord, error) {
 const lotteryLocalCardSQL = `(CASE WHEN ` + lotteryCardChatSQL + `=? THEN card ELSE
 	(SELECT card FROM lottery_partners WHERE lottery=lotteries.id AND chat=? AND decision='yes') END)`
 
+// Telegram may deliver a message after its original registration card was replaced.
+const lotteryMessageCardSQL = `coalesce((SELECT card FROM lottery_card_changes WHERE lottery=lotteries.id
+	AND chat=? AND replacement>? ORDER BY replacement LIMIT 1),` + lotteryLocalCardSQL + `)`
+
 func (s *lotteryStore) ByKeyword(group, chat, message int64, keyword string, now int64) (lotteryRecord, error) {
 	return scanLottery(s.db.QueryRow(lotterySelect+`WHERE chat=? AND keyword=? AND keyword!='' AND `+activityOpen+
-		` AND `+lotteryLocalCardSQL+` BETWEEN 1 AND ?-1`, group, keyword, now, chat, chat, message))
+		` AND `+lotteryMessageCardSQL+` BETWEEN 1 AND ?-1`, group, keyword, now, chat, message, chat, chat, message))
 }
 
 func (s *lotteryStore) delayCards(chat, retryAt int64) error {
@@ -87,8 +91,7 @@ func (s *lotteryStore) ReplaceCard(chat, id, oldCard, newCard, sentAt int64) err
 // assignment and the count trigger run in the same SQLite write statement.
 func (s *lotteryStore) Join(chat, id, uid int64, name string, now int64) (string, error) {
 	result, err := s.db.Exec(`INSERT INTO lottery_entries(lottery,uid,name,ticket)
-		SELECT id,?,?,entrants+1 FROM lotteries WHERE chat=? AND id=? AND state='open' AND card>0 AND awaiting=0 AND (comment_target=0 OR comments<comment_target)
-		AND (deadline=0 OR deadline>?) AND (target=0 OR entrants<target)
+		SELECT id,?,?,entrants+1 FROM lotteries WHERE chat=? AND id=? AND `+activityOpen+`
 		ON CONFLICT(lottery,uid) DO NOTHING`, uid, name, chat, id, now)
 	if err != nil {
 		return "", err
@@ -102,8 +105,7 @@ func (s *lotteryStore) Join(chat, id, uid int64, name string, now int64) (string
 	}
 	var duplicate bool
 	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery
-		WHERE l.chat=? AND l.id=? AND e.uid=? AND l.state='open' AND l.card>0 AND l.awaiting=0 AND (l.comment_target=0 OR l.comments<l.comment_target)
-		AND (l.deadline=0 OR l.deadline>?) AND (l.target=0 OR l.entrants<l.target))`, chat, id, uid, now).Scan(&duplicate)
+		WHERE l.chat=? AND l.id=? AND e.uid=? AND `+activityOpen+`)`, chat, id, uid, now).Scan(&duplicate)
 	if duplicate {
 		return "duplicate", nil
 	}
@@ -156,6 +158,9 @@ func (s *lotteryStore) Finish(chat, id int64, cancel bool, now int64) (lotteryRe
 }
 
 func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
+	if len(r.Options.Prizes) > 0 && lotteryPrizeSlots(r.Options.Prizes) != r.Slots {
+		return errors.New("lottery prize quantities differ from advertised slots")
+	}
 	tickets, err := eligibleLotteryTickets(tx, *r)
 	if err != nil {
 		return err
@@ -165,9 +170,6 @@ func drawLotteryWinners(tx *sql.Tx, r *lotteryRecord) error {
 		for range prize.Count {
 			awards = append(awards, prize.Name)
 		}
-	}
-	if len(r.Options.Prizes) > 0 && len(awards) != r.Slots {
-		return errors.New("lottery prize quantities differ from advertised slots")
 	}
 	for i, ticket := range tickets {
 		var w lotteryWinner

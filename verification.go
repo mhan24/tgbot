@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -21,7 +23,22 @@ const (
 	verifyRetry        = 30
 )
 
-var referralPattern = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./@%?=&:#-])(?i:(?:https?://)?t\.me/sooo)\?start=a_[0-9]+(?:$|[^a-zA-Z0-9_-])`)
+// Chinese text or emoji often leads directly into an explicit URL in a bio.
+var referralPattern = regexp.MustCompile(`^(?:[\p{Han}\p{So}\x{FE0F}\x{200D}\x{1F3FB}-\x{1F3FF}]*(?i:https?://))?(?i:t\.me/sooo)\?start=a_[0-9]+$`)
+
+func hasReferralLink(bio string) bool {
+	for _, token := range strings.FieldsFunc(bio, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("，。；：！？、（）【】《》「」『』“”‘’", r)
+	}) {
+		token = strings.TrimLeft(token, "([<\"'")
+		token = strings.TrimRight(token, ")]>\"'.,!;")
+		if referralPattern.MatchString(token) {
+			return true
+		}
+	}
+	return false
+}
+
 var concludedText = map[string]string{
 	"timeout":         "⌛ 验证超时，本次入群验证未通过。",
 	"delivery_failed": "⚠️ 验证卡片发送失败，本次入群验证未通过。",
@@ -35,6 +52,10 @@ type Verification struct{ b *Bot }
 
 const verifyColumns = "uid,chat,kind,nonce,expires,state,sent,send_attempts,card,restored,restore_attempts,approved,approve_attempts,finish_attempts,retry_at,updated"
 
+// Settled proofs remain available for a day. Keep them out of the per-second work queue.
+const verificationWork = `(state IN ('challenge','reject_bot','reject_ad_profile') OR
+	(state='passed' AND ((kind='request' AND approved=0) OR (kind='member' AND restored=0))))`
+
 func newVerification(b *Bot) (*Verification, error) {
 	_, err := b.db.Exec(`CREATE TABLE IF NOT EXISTS verification(
 		uid INTEGER PRIMARY KEY, chat INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -43,19 +64,40 @@ func newVerification(b *Bot) (*Verification, error) {
 		card INTEGER NOT NULL DEFAULT 0, restored INTEGER NOT NULL DEFAULT 0,
 		restore_attempts INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
 		approve_attempts INTEGER NOT NULL DEFAULT 0, finish_attempts INTEGER NOT NULL DEFAULT 0,
-		retry_at INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0)`)
+		retry_at INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
+	CREATE TABLE IF NOT EXISTS verification_restrictions(
+		uid INTEGER PRIMARY KEY REFERENCES verification(uid) ON DELETE CASCADE,
+		permissions TEXT NOT NULL, until_date INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS verification_referral_bans(
+		uid INTEGER PRIMARY KEY, chat INTEGER NOT NULL, kind TEXT NOT NULL, updated INTEGER NOT NULL,
+		finish_attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0);
+	CREATE INDEX IF NOT EXISTS verification_referral_bans_due ON verification_referral_bans(retry_at)`)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkVerificationSchema(b.db); err != nil {
 		return nil, err
 	}
+	if _, err := b.db.Exec(`CREATE INDEX IF NOT EXISTS verification_due ON verification(retry_at) WHERE ` + verificationWork + `;
+		CREATE INDEX IF NOT EXISTS verification_passed_expiry ON verification(expires) WHERE state='passed'`); err != nil {
+		return nil, err
+	}
 	return &Verification{b}, nil
 }
 
-// A fresh configuration has no verification table until the bot first starts.
 func checkVerificationSchema(db *sql.DB) error {
-	rows, err := db.Query("SELECT name FROM pragma_table_info('verification')")
+	if err := checkVerificationColumns(db, "verification", verifyColumns); err != nil {
+		return err
+	}
+	if err := checkVerificationColumns(db, "verification_restrictions", "uid,permissions,until_date"); err != nil {
+		return err
+	}
+	return checkVerificationColumns(db, "verification_referral_bans", "uid,chat,kind,updated,finish_attempts,retry_at")
+}
+
+// A read-only preflight accepts tables that the next startup will create.
+func checkVerificationColumns(db *sql.DB, table, columns string) error {
+	rows, err := db.Query("SELECT name FROM pragma_table_info(?)", table)
 	if err != nil {
 		return err
 	}
@@ -71,14 +113,14 @@ func checkVerificationSchema(db *sql.DB) error {
 	if err := rows.Err(); err != nil || len(present) == 0 {
 		return err
 	}
-	want := strings.Split(verifyColumns, ",")
+	want := strings.Split(columns, ",")
 	for _, name := range want {
 		if !present[name] {
-			return fmt.Errorf("incompatible verification schema: missing %s", name)
+			return fmt.Errorf("incompatible %s schema: missing %s", table, name)
 		}
 	}
 	if len(present) != len(want) {
-		return errors.New("incompatible verification schema: unexpected columns")
+		return fmt.Errorf("incompatible %s schema: unexpected columns", table)
 	}
 	return nil
 }
@@ -109,6 +151,19 @@ func scanVerification(scanner interface{ Scan(...any) error }) (*verificationRow
 }
 
 func (v *Verification) row(uid int64) (*verificationRow, error) {
+	// A pending permanent ban takes precedence without destroying a member's previous permissions.
+	r := &verificationRow{uid: uid, state: "ban_referral"}
+	err := v.b.db.QueryRow("SELECT chat,kind,updated,finish_attempts,retry_at FROM verification_referral_bans WHERE uid=?", uid).Scan(&r.chat, &r.kind, &r.updated, &r.finishAttempts, &r.retryAt)
+	if err == nil {
+		return r, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return v.admissionRow(uid)
+}
+
+func (v *Verification) admissionRow(uid int64) (*verificationRow, error) {
 	return scanVerification(v.b.db.QueryRow("SELECT "+verifyColumns+" FROM verification WHERE uid=?", uid))
 }
 func (v *Verification) update(query string, args ...any) error {
@@ -141,8 +196,29 @@ func (v *Verification) Admit(user M, kind string, chat int64, inviter M, bio str
 		}
 		return v.reject(uid, chat, kind, "reject_bot", "", row, requestDate)
 	}
+	row, err := v.row(uid)
+	if err != nil {
+		return err
+	}
+	if row != nil && row.state == "ban_referral" {
+		return v.queueReferralBan(context.Background(), uid, chat, kind, requestDate, nil)
+	}
+	white, err := v.b.ads.Whitelisted(uid)
+	if err != nil {
+		return err
+	}
+	return v.admitHuman(user, kind, chat, bio, requestDate, row, white)
+}
+
+func (v *Verification) admitHuman(user M, kind string, chat int64, bio string, requestDate int64, row *verificationRow, white bool) error {
+	uid := num(user["id"])
+	var member M
+	var err error
 	if kind == "member" {
-		member, err := v.b.member(v.b.group, uid)
+		member, err = v.b.member(v.b.group, uid)
+		if telegramMemberMissing(err) {
+			return nil
+		}
 		if err != nil || !active(member) {
 			return err
 		}
@@ -150,26 +226,28 @@ func (v *Verification) Admit(user M, kind string, chat int64, inviter M, bio str
 			return v.Exempt(uid)
 		}
 	}
-	row, err := v.row(uid)
-	if err != nil {
-		return err
+	if !white && kind == "member" {
+		bio, err = v.privateBio(context.Background(), uid)
+		if err != nil {
+			return err
+		}
 	}
-	now := time.Now().Unix()
-	if row != nil && row.state != "passed" && kind == "request" && row.updated > 0 && requestDate > row.updated {
+	if !white && hasReferralLink(bio) {
+		return v.queueReferralBan(context.Background(), uid, chat, kind, requestDate, nil)
+	}
+	newRequest := row != nil && kind == "request" && row.updated > 0 && requestDate > row.updated
+	if newRequest && row.state != "passed" {
 		// Telegram dates distinguish a new application from a replay of the old one.
 		v.editCard(row, concludedText["superseded"])
 		row = nil
 	}
 	if row != nil && row.state == "reject_ad_profile" {
-		white, err := v.b.ads.Whitelisted(uid)
-		if err != nil {
-			return err
-		}
 		if !white {
 			return v.reject(uid, chat, kind, row.state, "", row, requestDate)
 		}
 		return v.create(uid, chat, kind, row, requestDate)
 	}
+	now := time.Now().Unix()
 	if row != nil && row.state == "challenge" && row.kind == kind && (row.expires == 0 || (row.sent && row.expires <= now)) {
 		if row.retryAt > now {
 			return nil
@@ -187,9 +265,11 @@ func (v *Verification) Admit(user M, kind string, chat int64, inviter M, bio str
 		settled = active(member)
 	}
 	pending := row != nil && row.state == "challenge" && row.kind == kind
-	rejected, err := v.rejectProfile(user, uid, chat, kind, bio, settled || pending, row, requestDate)
-	if err != nil || rejected {
-		return err
+	if !white && !settled && !pending && v.b.ads.Enabled() {
+		name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
+		if score, ok := v.b.ai.ProfileAdScore(name, bio); ok && score >= v.b.ads.threshold {
+			return v.reject(uid, chat, kind, "reject_ad_profile", fmt.Sprintf("%.3f", score), row, requestDate)
+		}
 	}
 	if settled {
 		// A join update also confirms an approval whose API receipt was lost.
@@ -200,29 +280,37 @@ func (v *Verification) Admit(user M, kind string, chat int64, inviter M, bio str
 	}
 	if pending {
 		if !row.sent && row.retryAt <= now {
-			return v.deliver(row)
+			return v.deliver(row, member)
 		}
 		return nil
 	}
 	if passed {
-		if row.kind == "request" && !row.approved {
+		if row.kind == "request" && !row.approved && !newRequest {
 			if row.retryAt > now || row.approveAttempts >= permissionAttempts {
 				return nil
 			}
 			return v.retryPermission(row)
 		}
-		following, err := v.b.subscribed(uid)
+		following, err := v.b.activeMember(v.b.channel, uid)
+		now = time.Now().Unix()
+		if row.expires <= now || (err == nil && !following) {
+			return v.create(uid, chat, kind, row, requestDate)
+		}
 		if err != nil {
 			return err
-		}
-		if !following {
-			return v.create(uid, chat, kind, row, requestDate)
 		}
 		if kind == "member" {
 			return v.update("UPDATE verification SET kind='member',chat=?,restored=1 WHERE uid=?", chat, uid)
 		}
-		if err := v.update("UPDATE verification SET kind='request',chat=?,updated=?,card=0,nonce='',restored=0,restore_attempts=0,approved=0,approve_attempts=0,retry_at=0 WHERE uid=?", chat, requestDate, uid); err != nil {
+		var retryAt int64
+		if row.kind == "request" && !row.approved && row.approveAttempts < permissionAttempts {
+			retryAt = row.retryAt
+		}
+		if err := v.update("UPDATE verification SET kind='request',chat=?,updated=?,card=0,nonce='',restored=0,restore_attempts=0,approved=0,approve_attempts=0,retry_at=? WHERE uid=?", chat, requestDate, retryAt, uid); err != nil {
 			return err
+		}
+		if retryAt > now {
+			return nil
 		}
 		row.kind, row.chat, row.card, row.approveAttempts = "request", chat, 0, 0
 		_, err = v.approve(row)
@@ -231,38 +319,146 @@ func (v *Verification) Admit(user M, kind string, chat int64, inviter M, bio str
 	return v.create(uid, chat, kind, row, requestDate)
 }
 
-func (v *Verification) rejectProfile(user M, uid, chat int64, kind, bio string, cached bool, row *verificationRow, requestDate int64) (bool, error) {
-	if cached && bio == "" {
-		return false, nil
+func (v *Verification) privateBio(ctx context.Context, uid int64) (string, error) {
+	raw, err := v.b.callContext(ctx, "getChat", M{"chat_id": uid})
+	if verificationPermanent(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	profile := obj(raw)
+	if num(profile["id"]) != uid || profile["type"] != "private" {
+		return "", &APIError{Method: "getChat", Code: 503, Description: "Unexpected private profile"}
+	}
+	return str(profile["bio"]), nil
+}
+
+func (v *Verification) CheckMemberProfile(ctx context.Context, uid int64) error {
+	if uid <= 0 || uid == v.b.botID {
+		return nil
 	}
 	white, err := v.b.ads.Whitelisted(uid)
 	if err != nil || white {
-		return false, err
+		return err
 	}
-	if kind == "member" {
-		profile, err := v.b.call("getChat", M{"chat_id": uid})
-		if err == nil {
-			bio = str(obj(profile)["bio"])
-		} else if !verificationPermanent(err) {
-			return false, err
+	bio, err := v.privateBio(ctx, uid)
+	if err != nil || !hasReferralLink(bio) {
+		return err
+	}
+	raw, err := v.b.callContext(ctx, "getChatMember", M{"chat_id": v.b.group, "user_id": uid})
+	if telegramMemberMissing(err) {
+		return nil
+	}
+	member := obj(raw)
+	if err != nil || !active(member) || isAdmin(member) || flag(obj(member["user"])["is_bot"]) {
+		return err
+	}
+	return v.queueReferralBan(ctx, uid, v.b.group, "observed", 0, member)
+}
+
+func (v *Verification) queueReferralBan(ctx context.Context, uid, chat int64, kind string, date int64, member M) error {
+	// A membership update can arrive while an applicant's ban is awaiting Telegram.
+	err := v.update(`INSERT INTO verification_referral_bans(uid,chat,kind,updated) VALUES(?,?,?,?)
+		ON CONFLICT(uid) DO UPDATE SET kind=excluded.kind,chat=excluded.chat,updated=excluded.updated
+		WHERE (excluded.kind IN ('member','request') AND verification_referral_bans.kind='observed')
+		OR (excluded.kind='member' AND verification_referral_bans.kind='request')
+		OR (excluded.kind='request' AND excluded.updated>verification_referral_bans.updated)`, uid, chat, kind, date)
+	if err != nil {
+		return err
+	}
+	r, err := v.row(uid)
+	if err != nil || r == nil || r.state != "ban_referral" || r.retryAt > time.Now().Unix() {
+		return err
+	}
+	return v.finishReferralBan(ctx, r, member)
+}
+
+func (v *Verification) finishReferralBan(ctx context.Context, r *verificationRow, member M) error {
+	white, err := v.b.ads.Whitelisted(r.uid)
+	if err != nil {
+		return err
+	}
+	old, err := v.admissionRow(r.uid)
+	if err != nil {
+		return err
+	}
+	if white {
+		if old != nil && old.state == "challenge" && old.sent && old.expires > 0 {
+			// The saved link was unavailable while the ban was pending.
+			old.expires = time.Now().Unix() + int64(v.b.verifySeconds)
+			if err := v.update("UPDATE verification SET expires=? WHERE uid=?", old.expires, r.uid); err != nil {
+				return err
+			}
+		}
+		if r.kind != "observed" {
+			if err := v.admitHuman(M{"id": r.uid}, r.kind, r.chat, "", r.updated, old, true); err != nil {
+				return err
+			}
+		}
+		return v.update("DELETE FROM verification_referral_bans WHERE uid=?", r.uid)
+	}
+	var cooldown int64
+	if err := v.b.db.QueryRow("SELECT coalesce((SELECT cast(value AS INTEGER) FROM meta WHERE key='referral_ban_retry'),0)").Scan(&cooldown); err != nil {
+		return err
+	}
+	if cooldown > time.Now().Unix() {
+		return v.update("UPDATE verification_referral_bans SET retry_at=? WHERE uid=?", cooldown, r.uid)
+	}
+	params := M{"chat_id": v.b.group, "user_id": r.uid}
+	if member == nil {
+		var raw any
+		raw, err = v.b.callContext(ctx, "getChatMember", params)
+		if err != nil && !telegramMemberMissing(err) {
+			return v.deferConclusion(r, err, "referral_ban_deferred", "")
+		}
+		member = obj(raw)
+	}
+	if isAdmin(member) {
+		return v.Exempt(r.uid)
+	}
+	if (r.kind == "observed" && !active(member) && member["status"] != "kicked") || flag(obj(member["user"])["is_bot"]) {
+		return v.update("DELETE FROM verification_referral_bans WHERE uid=?", r.uid)
+	}
+	// A lost success receipt may leave only Telegram's permanent-ban status as confirmation.
+	alreadyBanned := member["status"] == "kicked" && num(member["until_date"]) == 0
+	if !alreadyBanned {
+		if _, err = v.b.callContext(ctx, "banChatMember", params); err != nil {
+			var api *APIError
+			if errors.As(err, &api) && api.Code == 429 {
+				if storeErr := deferUpstream(v.b.db, "referral_ban_retry", telegramRetryDelay(err, time.Second)); storeErr != nil {
+					return storeErr
+				}
+			}
+			return v.deferConclusion(r, err, "referral_ban_deferred", "")
 		}
 	}
-	detail := "sooo_referral"
-	if !referralPattern.MatchString(bio) {
-		if cached || !v.b.ads.Enabled() {
-			return false, nil
-		}
-		name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
-		score, ok := v.b.ai.ProfileAdScore(name, bio)
-		if !ok || score < v.b.ads.threshold {
-			return false, nil
-		}
-		detail = fmt.Sprintf("%.3f", score)
+	tx, err := v.b.db.Begin()
+	if err != nil {
+		return err
 	}
-	return true, v.reject(uid, chat, kind, "reject_ad_profile", detail, row, requestDate)
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM verification WHERE uid=?", r.uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM verification_referral_bans WHERE uid=?", r.uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO audit(at,actor,target,action,detail) SELECT unixepoch(),0,?,'ban_referral','sooo_referral'
+		WHERE ? OR NOT EXISTS(SELECT 1 FROM audit WHERE target=? AND action='ban_referral')`, r.uid, !alreadyBanned, r.uid); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	v.editCardContext(ctx, old, concludedText["unverified"])
+	return nil
 }
 
 func (v *Verification) Exempt(uid int64) error {
+	if err := v.update("DELETE FROM verification_referral_bans WHERE uid=?", uid); err != nil {
+		return err
+	}
 	r, err := v.row(uid)
 	if err != nil || r == nil {
 		return err
@@ -279,7 +475,7 @@ func (v *Verification) Exempt(uid int64) error {
 func (v *Verification) Forget(uid int64) error { return v.forget(context.Background(), uid) }
 
 func (v *Verification) forget(ctx context.Context, uid int64) error {
-	row, err := v.row(uid)
+	row, err := v.admissionRow(uid)
 	if err != nil || row == nil {
 		return err
 	}
@@ -293,7 +489,7 @@ func (v *Verification) forget(ctx context.Context, uid int64) error {
 
 func (v *Verification) Pending(uid int64) (bool, error) {
 	var pending bool
-	err := v.b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM verification WHERE uid=? AND state<>'passed')", uid).Scan(&pending)
+	err := v.b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM verification WHERE uid=? AND state<>'passed' UNION ALL SELECT 1 FROM verification_referral_bans WHERE uid=?)", uid, uid).Scan(&pending)
 	return pending, err
 }
 
@@ -306,9 +502,12 @@ func (v *Verification) OpenPrivate(uid, chat int64, payload string) (bool, error
 	if err != nil {
 		return true, err
 	}
-	if r != nil && r.state == "challenge" && r.nonce == nonce && r.expires > time.Now().Unix() {
+	switch status, msg := r.challengeStatus(nonce); status {
+	case 0:
 		_, err = v.b.send(chat, "请先关注频道，再完成人机验证。", M{"reply_markup": v.keyboard(r, true)})
-	} else {
+	case 200:
+		_, err = v.b.send(chat, msg)
+	default:
 		_, err = v.b.send(chat, "这条验证链接已失效或属于其他成员，请打开你自己的入群验证卡片。")
 	}
 	return true, err
@@ -325,26 +524,35 @@ func (v *Verification) Complete(uid int64, nonce string) (int, string) {
 
 const expiredChallenge = "这条验证已失效，请重新申请入群。"
 
+func (r *verificationRow) challengeStatus(nonce string) (int, string) {
+	if r == nil || nonce == "" || r.nonce != nonce || r.expires <= time.Now().Unix() {
+		return 410, expiredChallenge
+	}
+	if r.state == "passed" {
+		if r.approved || r.restored {
+			return 200, "你已通过验证。"
+		}
+		if r.approveAttempts >= permissionAttempts || r.restoreAttempts >= permissionAttempts {
+			return 200, "验证已通过，机器人多次处理入群权限失败，请联系群管理员。"
+		}
+		return 200, "你已通过验证，正在处理入群权限。"
+	}
+	if r.state != "challenge" {
+		return 410, expiredChallenge
+	}
+	return 0, ""
+}
+
 func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 	r, err := v.row(uid)
 	if err != nil {
 		return 0, "", err
 	}
-	if r == nil || nonce == "" || r.nonce != nonce || r.expires <= time.Now().Unix() {
-		return 410, expiredChallenge, nil
+	if status, msg := r.challengeStatus(nonce); status != 0 {
+		return status, msg, nil
 	}
-	if r.state == "passed" {
-		if r.approved || r.restored {
-			return 200, "你已通过验证。", nil
-		}
-		if r.approveAttempts >= permissionAttempts || r.restoreAttempts >= permissionAttempts {
-			return 200, "验证已通过，机器人多次处理入群权限失败，请联系群管理员。", nil
-		}
-		return 200, "你已通过验证，正在处理入群权限。", nil
-	}
-	if r.state != "challenge" {
-		return 410, expiredChallenge, nil
-	}
+	following, subErr := v.b.activeMember(v.b.channel, uid)
+	releaseMute := false
 	if r.kind == "member" {
 		member, err := v.b.member(v.b.group, uid)
 		switch {
@@ -355,16 +563,21 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 		case isAdmin(member):
 			return 200, "你已是群管理员，无需入群验证。", v.Exempt(uid)
 		}
+		releaseMute = hasVerificationMute(member)
 	}
-	member, err := v.b.subscribed(uid)
-	if err != nil {
+	if subErr != nil {
 		return 503, "暂时无法确认频道关注状态，请稍后重试。", nil
 	}
-	if !member {
+	if !following {
 		return 403, "尚未检测到关注频道。请先关注频道，再重新验证。", nil
 	}
+	tx, err := v.b.db.Begin()
+	if err != nil {
+		return 0, "", err
+	}
+	defer tx.Rollback()
 	now := time.Now().Unix()
-	res, err := v.b.db.Exec("UPDATE verification SET state='passed', expires=? WHERE uid=? AND nonce=? AND state='challenge' AND expires>?", now+passedTTL, uid, nonce, now)
+	res, err := tx.Exec("UPDATE verification SET state='passed',expires=?,restored=? WHERE uid=? AND nonce=? AND state='challenge' AND expires>?", now+passedTTL, r.kind == "member" && !releaseMute, uid, nonce, now)
 	if err != nil {
 		return 0, "", err
 	}
@@ -375,32 +588,32 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 	if changed == 0 {
 		return 410, expiredChallenge, nil
 	}
+	if err := commitWithAudit(tx, 0, uid, "verified", ""); err != nil {
+		return 0, "", err
+	}
 	if r.kind == "request" {
 		result, err := v.approve(r)
 		if err != nil {
 			return 0, "", err
 		}
-		if result == approvalExpired {
+		if result == permissionExpired {
 			return 410, "入群申请已失效，请重新申请入群。", nil
 		}
-		if err = v.b.audit(0, uid, "verified", ""); err != nil {
-			return 0, "", err
-		}
-		if result == approvalDeferred {
+		if result == permissionDeferred {
 			v.editCard(r, "✅ 已通过验证，正在提交入群申请。")
 			return 200, "验证已通过，正在为你提交入群申请。", nil
 		}
-	} else {
-		if err := v.b.audit(0, uid, "verified", ""); err != nil {
-			return 0, "", err
-		}
-		restored, err := v.restore(r)
+	} else if releaseMute {
+		result, err := v.restore(r)
 		if err != nil {
 			return 0, "", err
 		}
-		if !restored {
-			v.editCard(r, "✅ 已通过验证，恢复发言失败，正在自动重试。")
-			return 200, "验证已通过，但恢复发言失败。机器人会自动重试。", nil
+		if result == permissionExpired {
+			return 410, expiredChallenge, nil
+		}
+		if result == permissionDeferred {
+			v.editCard(r, "✅ 已通过验证，正在处理群内发言权限。")
+			return 200, "验证已通过，机器人会继续处理群内发言权限。", nil
 		}
 	}
 	v.editCard(r, "✅ 已通过频道关注与人机验证。")
@@ -410,30 +623,45 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 // Snapshot due rows before running actions, so a single-connection SQLite pool can service writes.
 func (v *Verification) Tick() error {
 	now := time.Now().Unix()
-	rows, err := v.b.db.Query("SELECT "+verifyColumns+` FROM verification WHERE retry_at<=? AND
-	 ((state='challenge' AND (expires<=? OR sent=0)) OR
-	 state IN ('reject_bot','reject_ad_profile') OR
-	 (state='passed' AND ((kind='request' AND approved=0 AND approve_attempts<?) OR
-	 (kind='member' AND restored=0 AND restore_attempts<?)))) ORDER BY retry_at, uid LIMIT 16`, now, now, permissionAttempts, permissionAttempts)
+	rows, err := v.b.db.Query(`SELECT uid,retry_at FROM verification WHERE `+verificationWork+`
+	 AND retry_at<=? AND (state!='challenge' OR expires<=? OR sent=0)
+	 AND (state!='passed' OR CASE kind WHEN 'request' THEN approve_attempts ELSE restore_attempts END<?)
+	 AND NOT EXISTS(SELECT 1 FROM verification_referral_bans b WHERE b.uid=verification.uid)
+	 UNION ALL SELECT uid,retry_at FROM verification_referral_bans WHERE retry_at<=?
+	 ORDER BY retry_at,uid LIMIT 16`, now, now, permissionAttempts, now)
 	if err != nil {
 		return err
 	}
-	var due []*verificationRow
+	var due []int64
 	for rows.Next() {
-		r, err := scanVerification(rows)
-		if err != nil {
+		var uid, retry int64
+		if err := rows.Scan(&uid, &retry); err != nil {
 			rows.Close()
 			return err
 		}
-		due = append(due, r)
+		due = append(due, uid)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return err
 	}
-	for _, r := range due {
+	// The same event loop accepts web completions. Yield between members when Telegram is slow.
+	batchEnd := time.Now().Add(3 * time.Second)
+	for _, uid := range due {
+		if !time.Now().Before(batchEnd) {
+			break
+		}
+		r, err := v.row(uid)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			continue
+		}
 		switch {
+		case r.state == "ban_referral":
+			err = v.finishReferralBan(context.Background(), r, nil)
 		case r.state == "passed":
 			err = v.retryPermission(r)
 		case r.state == "reject_bot" || r.state == "reject_ad_profile":
@@ -443,16 +671,17 @@ func (v *Verification) Tick() error {
 		case r.sendAttempts >= deliveryAttempts:
 			err = v.fail(r, "delivery_failed")
 		default:
+			var member M
 			if r.kind == "member" {
-				needed, err := v.needsMemberChallenge(r)
+				member, err = v.memberForChallenge(r)
 				if err != nil {
 					return err
 				}
-				if !needed {
+				if member == nil {
 					continue
 				}
 			}
-			err = v.deliver(r)
+			err = v.deliver(r, member)
 		}
 		if err != nil {
 			return err
@@ -462,22 +691,28 @@ func (v *Verification) Tick() error {
 		AND (kind='departed' OR approved=1 OR restored=1 OR approve_attempts>=? OR restore_attempts>=?)`, now, permissionAttempts, permissionAttempts)
 }
 
-func (v *Verification) needsMemberChallenge(r *verificationRow) (bool, error) {
+func (v *Verification) memberForChallenge(r *verificationRow) (M, error) {
 	member, err := v.b.member(v.b.group, r.uid)
 	switch {
 	case telegramMemberMissing(err):
-		return false, v.Forget(r.uid)
+		return nil, v.Forget(r.uid)
 	case err != nil:
-		return false, v.deferRetry(r.uid, err)
+		return nil, v.deferRetry(r.uid, err)
 	case isAdmin(member):
-		return false, v.Exempt(r.uid)
+		return nil, v.Exempt(r.uid)
 	case !active(member):
-		return false, v.Forget(r.uid)
+		return nil, v.Forget(r.uid)
 	}
-	return true, nil
+	return member, nil
 }
 
 func (v *Verification) retryPermission(r *verificationRow) error {
+	// Check mutable group restrictions last, immediately before restoring permissions.
+	var following bool
+	var subErr error
+	if r.kind == "member" && r.expires > time.Now().Unix() {
+		following, subErr = v.b.activeMember(v.b.channel, r.uid)
+	}
 	member, err := v.b.member(v.b.group, r.uid)
 	if err != nil && !telegramMemberMissing(err) {
 		return v.deferRetry(r.uid, err)
@@ -490,29 +725,45 @@ func (v *Verification) retryPermission(r *verificationRow) error {
 		return v.update("UPDATE verification SET approved=1,retry_at=0 WHERE uid=?", r.uid)
 	case r.kind == "member" && !active(member):
 		return v.Forget(r.uid)
-	case r.kind == "member" && member["status"] == "member":
-		v.editCard(r, "✅ 已通过验证，已恢复发言。")
+	case r.kind == "member" && !hasVerificationMute(member):
+		v.editCard(r, "✅ 已通过频道关注与人机验证。")
 		return v.update("UPDATE verification SET restored=1,retry_at=0 WHERE uid=?", r.uid)
 	}
-	following, err := v.b.subscribed(r.uid)
-	if err != nil {
-		return v.deferRetry(r.uid, err)
+	if r.kind == "request" && r.expires > time.Now().Unix() {
+		following, subErr = v.b.activeMember(v.b.channel, r.uid)
 	}
-	if !following || r.expires <= time.Now().Unix() {
+	if r.expires <= time.Now().Unix() || (subErr == nil && !following) {
 		return v.create(r.uid, r.chat, r.kind, r, r.updated)
+	}
+	if subErr != nil {
+		return v.deferRetry(r.uid, subErr)
 	}
 	if r.kind == "request" {
 		result, err := v.approve(r)
-		if err == nil && result == approvalDone {
+		if err == nil && result == permissionDone {
 			v.editCard(r, "✅ 已通过验证，入群申请已批准。")
 		}
 		return err
 	}
-	restored, err := v.restore(r)
-	if err == nil && restored {
-		v.editCard(r, "✅ 已通过验证，已恢复发言。")
+	result, err := v.restore(r)
+	if err == nil && result == permissionDone {
+		v.editCard(r, "✅ 已通过频道关注与人机验证。")
 	}
 	return err
+}
+
+// Verification applies an indefinite mute with every individual permission disabled.
+// A timed or partial restriction belongs to a different moderation decision.
+func hasVerificationMute(member M) bool {
+	if member["status"] != "restricted" || num(member["until_date"]) != 0 {
+		return false
+	}
+	for _, key := range chatPermissions {
+		if flag(member[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *Verification) create(uid, chat int64, kind string, old *verificationRow, requestDate int64) error {
@@ -523,31 +774,95 @@ func (v *Verification) create(uid, chat int64, kind string, old *verificationRow
 	}
 	now := time.Now().Unix()
 	r := &verificationRow{uid: uid, chat: chat, kind: kind, state: "challenge", nonce: hex.EncodeToString(secret[:]), expires: now + int64(v.b.verifySeconds)}
-	if err := v.update("INSERT OR REPLACE INTO verification(uid,chat,kind,nonce,expires,updated) VALUES(?,?,?,?,?,?)", uid, chat, kind, r.nonce, r.expires, requestDate); err != nil {
+	var member M
+	if kind == "member" {
+		// Profile checks can take time. Capture the live policy immediately before the mute.
+		var err error
+		member, err = v.b.member(v.b.group, uid)
+		switch {
+		case telegramMemberMissing(err) || err == nil && !active(member):
+			return v.Forget(uid)
+		case err != nil:
+			return err
+		case isAdmin(member):
+			return v.Exempt(uid)
+		}
+	}
+	tx, err := v.b.db.Begin()
+	if err != nil {
 		return err
 	}
-	return v.deliver(r)
-}
-
-func (v *Verification) deliver(r *verificationRow) error {
-	if r.kind == "member" {
-		if err := v.b.setVerificationPermissions(r.uid, false); err != nil {
-			if verificationRateLimited(err) {
-				return v.deferRetry(r.uid, err)
-			}
-			if !verificationPermanent(err) && r.sendAttempts+1 < deliveryAttempts {
-				return v.update("UPDATE verification SET send_attempts=send_attempts+1,retry_at=? WHERE uid=?", verificationRetryAt(err), r.uid)
-			}
-			if err := v.b.audit(0, r.uid, "verification_restrict_failed", ""); err != nil {
+	defer tx.Rollback()
+	var saved sql.NullString
+	var until int64
+	if hasVerificationMute(member) {
+		if old != nil && old.kind == "member" && old.state == "passed" && !old.restored {
+			// A renewed challenge inherits the restriction from before the first mute.
+			err = tx.QueryRow("SELECT permissions,until_date FROM verification_restrictions WHERE uid=?", uid).Scan(&saved, &until)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			return v.fail(r, "restrict_failed")
+		} else {
+			// A full mute already present at the first admission belongs to a moderator.
+			saved = sql.NullString{String: "{}", Valid: true}
+		}
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO verification(uid,chat,kind,nonce,expires,updated) VALUES(?,?,?,?,?,?)", uid, chat, kind, r.nonce, r.expires, requestDate); err != nil {
+		return err
+	}
+	if saved.Valid {
+		if _, err := tx.Exec("INSERT INTO verification_restrictions(uid,permissions,until_date) VALUES(?,?,?)", uid, saved.String, until); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return v.deliver(r, member)
+}
+
+func (v *Verification) deliver(r *verificationRow, member M) error {
+	if r.kind == "member" && !hasVerificationMute(member) {
+		// Record the live policy before changing it, including on a delivery retry.
+		if member["status"] == "restricted" {
+			permissions := M{}
+			for _, key := range chatPermissions {
+				permissions[key] = flag(member[key])
+			}
+			raw, err := json.Marshal(permissions)
+			if err != nil {
+				return err
+			}
+			if err := v.update("INSERT OR REPLACE INTO verification_restrictions(uid,permissions,until_date) VALUES(?,?,?)", r.uid, string(raw), num(member["until_date"])); err != nil {
+				return err
+			}
+		} else if err := v.update("DELETE FROM verification_restrictions WHERE uid=?", r.uid); err != nil {
+			return err
+		}
+		if err := v.b.setVerificationPermissions(r.uid, false); err != nil {
+			var api *APIError
+			if errors.As(err, &api) && api.Code == 429 {
+				return v.deferRetry(r.uid, err)
+			}
+			if !verificationPermanent(err) {
+				if r.sendAttempts+1 < deliveryAttempts {
+					return v.update("UPDATE verification SET send_attempts=send_attempts+1,retry_at=? WHERE uid=?", verificationRetryAt(err), r.uid)
+				}
+				// The final request may have applied the mute before its reply was lost.
+				member, err = v.memberForChallenge(r)
+				if err != nil || member == nil {
+					return err
+				}
+			}
+			if !hasVerificationMute(member) {
+				return v.fail(r, "restrict_failed")
+			}
 		}
 	}
 	text := fmt.Sprintf("<a href=\"tg://user?id=%d\">新成员</a>，请先关注频道，再完成人机验证。验证限时 %s。", r.uid, v.LimitText())
 	card, err := v.b.send(r.chat, text, M{"reply_markup": v.keyboard(r, r.kind == "request")})
 	if err != nil {
-		if verificationRateLimited(err) {
+		if verificationUpstreamUnavailable(err) {
 			return v.deferRetry(r.uid, err)
 		}
 		n := r.sendAttempts + 1
@@ -556,17 +871,21 @@ func (v *Verification) deliver(r *verificationRow) error {
 		}
 		return v.update("UPDATE verification SET send_attempts=?,retry_at=? WHERE uid=?", n, verificationRetryAt(err), r.uid)
 	}
+	cardID := num(card["message_id"])
+	if cardID <= 0 {
+		return v.deferRetry(r.uid, nil)
+	}
 	expires := time.Now().Unix() + int64(v.b.verifySeconds)
-	return v.update("UPDATE verification SET sent=1,send_attempts=send_attempts+1,retry_at=0,card=?,expires=? WHERE uid=?", num(card["message_id"]), expires, r.uid)
+	return v.update("UPDATE verification SET sent=1,send_attempts=send_attempts+1,retry_at=0,card=?,expires=? WHERE uid=?", cardID, expires, r.uid)
 }
 
 func verificationPermanent(err error) bool {
 	var api *APIError
 	return errors.As(err, &api) && api.Permanent()
 }
-func verificationRateLimited(err error) bool {
+func verificationUpstreamUnavailable(err error) bool {
 	var api *APIError
-	return errors.As(err, &api) && api.Code == 429
+	return errors.As(err, &api) && (api.Code == 429 || api.Code/100 == 5)
 }
 func (v *Verification) deferRetry(uid int64, err error) error {
 	return v.update("UPDATE verification SET retry_at=? WHERE uid=?", verificationRetryAt(err), uid)
@@ -574,26 +893,12 @@ func (v *Verification) deferRetry(uid int64, err error) error {
 func verificationRetryAt(err error) int64 {
 	return time.Now().Add(telegramRetryDelay(err, verifyRetry*time.Second)).Unix()
 }
-func telegramPermanentError(err error, terms ...string) bool {
-	var api *APIError
-	if !errors.As(err, &api) || !api.Permanent() {
-		return false
-	}
-	desc := strings.ToLower(api.Description)
-	for _, term := range terms {
-		if strings.Contains(desc, term) {
-			return true
-		}
-	}
-	return false
-}
-
 func telegramMemberMissing(err error) bool {
-	return telegramPermanentError(err, "user not found", "user is deactivated", "user_id_invalid", "participant_id_invalid", "user_not_participant")
+	return telegramUserUnavailable(err) || telegramErrorIs(err, 400, "participant_id_invalid", "user_not_participant")
 }
 
-func verificationSettled(err error) bool {
-	return telegramMemberMissing(err) || telegramPermanentError(err, "hide_requester_missing", "user_already_participant")
+func verificationSettled(kind string, err error) bool {
+	return telegramMemberMissing(err) || kind == "request" && telegramErrorIs(err, 400, "hide_requester_missing", "user_already_participant")
 }
 
 func (v *Verification) fail(r *verificationRow, reason string) error {
@@ -603,13 +908,26 @@ func (v *Verification) fail(r *verificationRow, reason string) error {
 		}
 		v.editCard(r, concludedText[reason])
 	}
-	if err := v.conclude(r.uid, r.kind); err != nil && !verificationSettled(err) {
+	if err := v.conclude(r.uid, r.kind); err != nil && !verificationSettled(r.kind, err) {
 		return v.deferConclusion(r, err, "verification_conclusion_deferred:"+reason, "")
 	}
-	if err := v.update("DELETE FROM verification WHERE uid=?", r.uid); err != nil {
+	return v.recordConclusion(r.uid, "verification_"+reason, "")
+}
+
+func (v *Verification) recordConclusion(uid int64, action, detail string) error {
+	return v.updateWithAudit(uid, action, detail, "DELETE FROM verification WHERE uid=?", uid)
+}
+
+func (v *Verification) updateWithAudit(uid int64, action, detail, query string, args ...any) error {
+	tx, err := v.b.db.Begin()
+	if err != nil {
 		return err
 	}
-	return v.b.audit(0, r.uid, "verification_"+reason, "")
+	defer tx.Rollback()
+	if _, err := tx.Exec(query, args...); err != nil {
+		return err
+	}
+	return commitWithAudit(tx, 0, uid, action, detail)
 }
 
 func (v *Verification) deferConclusion(r *verificationRow, cause error, action, detail string) error {
@@ -619,13 +937,15 @@ func (v *Verification) deferConclusion(r *verificationRow, cause error, action, 
 		delay = time.Hour
 	}
 	retryAt := time.Now().Add(telegramRetryDelay(cause, delay)).Unix()
-	if err := v.update("UPDATE verification SET finish_attempts=?,retry_at=? WHERE uid=?", n, retryAt, r.uid); err != nil {
-		return err
+	table := "verification"
+	if r.state == "ban_referral" {
+		table = "verification_referral_bans"
 	}
-	if n == conclusionAttempts || (n == 1 && r.state != "challenge") {
-		return v.b.audit(0, r.uid, action, detail)
+	query := "UPDATE " + table + " SET finish_attempts=?,retry_at=? WHERE uid=?"
+	if n != 1 && n != conclusionAttempts {
+		return v.update(query, n, retryAt, r.uid)
 	}
-	return nil
+	return v.updateWithAudit(r.uid, action, detail, query, n, retryAt, r.uid)
 }
 
 func (v *Verification) conclude(uid int64, kind string) error {
@@ -647,27 +967,64 @@ func (v *Verification) removeMember(uid int64) error {
 	return err
 }
 
-func (v *Verification) restore(r *verificationRow) (bool, error) {
-	if err := v.b.setVerificationPermissions(r.uid, true); err != nil && !verificationSettled(err) {
-		if verificationRateLimited(err) {
-			return false, v.deferRetry(r.uid, err)
+func savedChatPermissions(raw string) M {
+	var permissions M
+	if err := json.Unmarshal([]byte(raw), &permissions); err != nil {
+		return nil
+	}
+	for _, value := range permissions {
+		if _, ok := value.(bool); !ok {
+			return nil
 		}
-		n := r.restoreAttempts + 1
-		if err := v.update("UPDATE verification SET restore_attempts=?,retry_at=? WHERE uid=?", n, verificationRetryAt(err), r.uid); err != nil {
-			return false, err
+	}
+	return permissions
+}
+
+func (v *Verification) restore(r *verificationRow) (permissionResult, error) {
+	var raw string
+	var until int64
+	err := v.b.db.QueryRow("SELECT permissions,until_date FROM verification_restrictions WHERE uid=?", r.uid).Scan(&raw, &until)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return permissionDeferred, err
+	}
+	now := time.Now().Unix()
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || until > 0 && until <= now:
+		err = v.b.setVerificationPermissions(r.uid, true)
+	case until > 0 && until <= now+75:
+		// Telegram turns durations below 30 seconds into permanent mutes. Allow for a 45s API call.
+		return permissionDeferred, v.update("UPDATE verification SET retry_at=? WHERE uid=?", until, r.uid)
+	case raw == "{}" && until == 0:
+		// The preexisting permanent mute already matches the live restriction.
+		err = nil
+	default:
+		permissions := savedChatPermissions(raw)
+		if permissions == nil || until < 0 {
+			log.Printf("cannot restore uid=%d: check saved permissions and expiry", r.uid)
+			return permissionDeferred, v.deferRetry(r.uid, nil)
 		}
-		if n >= permissionAttempts {
-			if err := v.b.audit(0, r.uid, "verification_restore_gaveup", ""); err != nil {
-				return false, err
-			}
+		_, err = v.b.call("restrictChatMember", M{"chat_id": v.b.group, "user_id": r.uid, "permissions": permissions, "until_date": until, "use_independent_chat_permissions": true})
+	}
+	if err != nil {
+		if telegramMemberMissing(err) {
+			return permissionExpired, v.Forget(r.uid)
+		}
+		if verificationUpstreamUnavailable(err) {
+			return permissionDeferred, v.deferRetry(r.uid, err)
+		}
+		exhausted, storeErr := v.recordPermissionFailure(r, err)
+		if storeErr != nil {
+			return permissionDeferred, storeErr
+		}
+		if exhausted {
 			_, err := v.b.send(v.b.group, fmt.Sprintf("⚠️ 成员 <a href=\"tg://user?id=%d\">UID %d</a> 已通过验证，但机器人多次恢复发言失败，请在群设置中手动解除限制。", r.uid, r.uid))
 			if err != nil {
 				log.Printf("admin notice failed uid=%d: %v", r.uid, err)
 			}
 		}
-		return false, nil
+		return permissionDeferred, nil
 	}
-	return true, v.update("UPDATE verification SET restored=1,retry_at=0 WHERE uid=?", r.uid)
+	return permissionDone, v.update("UPDATE verification SET restored=1,retry_at=0 WHERE uid=?", r.uid)
 }
 
 func (v *Verification) reject(uid, chat int64, kind, reason, detail string, old *verificationRow, requestDate int64) error {
@@ -700,8 +1057,10 @@ func (v *Verification) finishRejection(r *verificationRow, detail string) error 
 				return err
 			}
 		}
+		var member M
 		if r.kind == "member" && (white || r.state == "reject_bot") {
-			if needed, err := v.needsMemberChallenge(r); err != nil || !needed {
+			member, err = v.memberForChallenge(r)
+			if err != nil || member == nil {
 				return err
 			}
 		}
@@ -714,59 +1073,64 @@ func (v *Verification) finishRejection(r *verificationRow, detail string) error 
 	} else {
 		_, err = v.b.call("banChatMember", M{"chat_id": v.b.group, "user_id": r.uid})
 	}
-	if err != nil && !verificationSettled(err) {
+	if err != nil && !verificationSettled(r.kind, err) {
 		return v.deferConclusion(r, err, "reject_failed:"+r.state, detail)
 	}
-	if err := v.update("DELETE FROM verification WHERE uid=?", r.uid); err != nil {
-		return err
-	}
-	return v.b.audit(0, r.uid, r.state, detail)
+	return v.recordConclusion(r.uid, r.state, detail)
 }
 
-type approvalResult int
+type permissionResult int
 
 const (
-	approvalExpired approvalResult = iota
-	approvalDeferred
-	approvalDone
+	permissionExpired permissionResult = iota
+	permissionDeferred
+	permissionDone
 )
 
-func (v *Verification) approve(r *verificationRow) (approvalResult, error) {
+func (v *Verification) recordPermissionFailure(r *verificationRow, cause error) (bool, error) {
+	n, action := r.restoreAttempts+1, "verification_restore_gaveup"
+	query := "UPDATE verification SET restore_attempts=?,retry_at=? WHERE uid=?"
+	if r.kind == "request" {
+		n, action = r.approveAttempts+1, "verification_approve_gaveup"
+		query = "UPDATE verification SET approve_attempts=?,retry_at=? WHERE uid=?"
+	}
+	retryAt := verificationRetryAt(cause)
+	if n < permissionAttempts {
+		return false, v.update(query, n, retryAt, r.uid)
+	}
+	return true, v.updateWithAudit(r.uid, action, "", query, n, retryAt, r.uid)
+}
+
+func (v *Verification) approve(r *verificationRow) (permissionResult, error) {
 	_, err := v.b.call("approveChatJoinRequest", M{"chat_id": v.b.group, "user_id": r.uid})
-	if telegramPermanentError(err, "hide_requester_missing") {
+	if telegramErrorIs(err, 400, "hide_requester_missing") {
 		// Telegram also reports a missing request if an earlier approval succeeded.
 		member, lookupErr := v.b.member(v.b.group, r.uid)
-		if lookupErr != nil {
-			err = lookupErr
-		} else if active(member) {
+		if lookupErr != nil && !telegramMemberMissing(lookupErr) {
+			return permissionDeferred, v.deferRetry(r.uid, lookupErr)
+		}
+		if lookupErr == nil && active(member) {
 			err = nil
 		}
 	}
 	if err != nil {
 		switch {
-		case verificationRateLimited(err):
-			return approvalDeferred, v.deferRetry(r.uid, err)
-		case telegramPermanentError(err, "user_already_participant"):
+		case verificationUpstreamUnavailable(err):
+			return permissionDeferred, v.deferRetry(r.uid, err)
+		case telegramErrorIs(err, 400, "user_already_participant"):
 			// Telegram has already approved this request.
-		case verificationSettled(err):
+		case verificationSettled(r.kind, err):
 			v.editCard(r, "入群申请已失效，请重新申请入群。")
-			if err := v.update("DELETE FROM verification WHERE uid=?", r.uid); err != nil {
-				return approvalExpired, err
-			}
-			return approvalExpired, v.b.audit(0, r.uid, "verification_approve_expired", "")
+			return permissionExpired, v.recordConclusion(r.uid, "verification_approve_expired", "")
 		default:
-			n := r.approveAttempts + 1
-			if err := v.update("UPDATE verification SET approve_attempts=?,retry_at=? WHERE uid=?", n, verificationRetryAt(err), r.uid); err != nil {
-				return approvalDeferred, err
-			}
-			if n == permissionAttempts {
+			exhausted, storeErr := v.recordPermissionFailure(r, err)
+			if storeErr == nil && exhausted {
 				v.editCard(r, "✅ 已通过验证，但机器人多次批准入群申请失败，请联系群管理员。")
-				return approvalDeferred, v.b.audit(0, r.uid, "verification_approve_gaveup", "")
 			}
-			return approvalDeferred, nil
+			return permissionDeferred, storeErr
 		}
 	}
-	return approvalDone, v.update("UPDATE verification SET approved=1,retry_at=0 WHERE uid=?", r.uid)
+	return permissionDone, v.update("UPDATE verification SET approved=1,retry_at=0 WHERE uid=?", r.uid)
 }
 
 func (v *Verification) LimitText() string {

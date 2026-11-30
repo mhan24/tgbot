@@ -77,7 +77,8 @@ func TestWebAppSignedFieldSyntax(t *testing.T) {
 }
 
 func TestVerificationEndpoint(t *testing.T) {
-	nonce := strings.Repeat("e", 32)
+	f := makeVerificationFixture(t)
+	nonce := f.admit(56, "request", "").nonce
 	var statusUpstream = 200
 	var cfResponse = map[string]any{"success": true, "hostname": "verify.example", "action": "group_join", "cdata": nonce}
 	posts, admissions := 0, 0
@@ -91,7 +92,7 @@ func TestVerificationEndpoint(t *testing.T) {
 		json.NewEncoder(w).Encode(cfResponse)
 	}))
 	defer cf.Close()
-	handle, err := newTurnstileHandler(verificationTestConfig(), func(uid int64, challenge string) (int, string) {
+	handle, err := newTurnstileHandler(verificationTestConfig(), f.v, func(uid int64, challenge string) (int, string) {
 		if uid != 56 || challenge != nonce {
 			t.Error("admitting wrong user")
 		}
@@ -186,6 +187,24 @@ func TestVerificationEndpoint(t *testing.T) {
 	if msg := post(200); msg["message"] != "已批准" || admissions != 1 {
 		t.Fatal("did not admit verified user")
 	}
+	before := posts
+	for _, op := range []string{"question", "verify"} {
+		payload["operation"], payload["initData"] = op, testWebIdentity(57)
+		post(410)
+		payload["initData"], payload["challenge"] = initData, strings.Repeat("f", 32)
+		post(410)
+		payload["challenge"] = nonce
+		f.exec("UPDATE verification SET expires=unixepoch()-1 WHERE uid=56")
+		post(410)
+		f.exec("UPDATE verification SET expires=unixepoch()+60,state='passed',approved=1 WHERE uid=56")
+		if msg := post(200); msg["message"] != "你已通过验证。" || len(msg) != 1 {
+			t.Fatalf("unexpected saved result: %v", msg)
+		}
+		f.exec("UPDATE verification SET state='challenge',approved=0 WHERE uid=56")
+	}
+	if posts != before || admissions != 1 {
+		t.Fatal("stale link or saved result repeated upstream verification")
+	}
 }
 
 func TestTurnstileProductionSettings(t *testing.T) {
@@ -209,7 +228,7 @@ func TestTurnstileProductionSettings(t *testing.T) {
 		t.Fatal("accepted identical public and private keys")
 	}
 	cfg["TURNSTILE_SITE_KEY"] = `a"><img`
-	h, err := newTurnstileHandler(cfg, nil)
+	h, err := newTurnstileHandler(cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

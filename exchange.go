@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"math"
 	"math/big"
 	"net/http"
@@ -17,24 +18,38 @@ import (
 )
 
 const rateUsage = "用法：/rate 100 USD CNY，或 /rate USD CNY。"
+const metaSchema = "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);"
 
 var errRateUnavailable = errors.New("汇率服务暂时不可用，请稍后重试。")
 var amountPattern = regexp.MustCompile(`^(?:[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,3}(?:_[0-9]{3}){1,4})(?:\.[0-9]{1,8})?$`)
 var amountSeparators = strings.NewReplacer(",", "", "_", "")
 
 type Exchange struct {
-	db          *sql.DB
-	url         string
-	mu          sync.Mutex
-	failedUntil time.Time
+	db  *sql.DB
+	url string
+	mu  sync.Mutex
 }
 
 func NewExchange(db *sql.DB) (*Exchange, error) {
-	_, err := db.Exec("CREATE TABLE IF NOT EXISTS rates(base TEXT PRIMARY KEY, stamp INTEGER, fetched INTEGER, payload TEXT NOT NULL)")
+	_, err := db.Exec(metaSchema + "CREATE TABLE IF NOT EXISTS rates(base TEXT PRIMARY KEY, stamp INTEGER, fetched INTEGER, payload TEXT NOT NULL)")
 	if err != nil {
 		return nil, err
 	}
 	return &Exchange{db: db, url: "https://api.exchangerate.fun/latest?base=USD"}, nil
+}
+
+func upstreamCooling(db *sql.DB, key string) (bool, error) {
+	var waiting bool
+	err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE key=? AND cast(value AS INTEGER)>unixepoch())", key).Scan(&waiting)
+	return waiting, err
+}
+
+func deferUpstream(db *sql.DB, key string, delay time.Duration) error {
+	// Round up so the whole-second SQLite timestamp never shortens Retry-After.
+	until := time.Now().Add(delay).Unix() + 1
+	_, err := db.Exec(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE
+		SET value=max(cast(value AS INTEGER),cast(excluded.value AS INTEGER))`, key, until)
+	return err
 }
 
 func (e *Exchange) usdRates() (rates M, stamp int64, err error) {
@@ -52,13 +67,15 @@ func (e *Exchange) usdRates() (rates M, stamp int64, err error) {
 	if err != nil && err != sql.ErrNoRows {
 		return nil, 0, errRateUnavailable
 	}
-	if now.Before(e.failedUntil) {
+	if cooling, err := upstreamCooling(e.db, "exchange_retry"); err != nil || cooling {
 		return nil, 0, errRateUnavailable
 	}
 	payload, err := httpJSON(http.MethodGet, e.url, nil, nil, 6*time.Second)
 	rates = obj(payload["rates"])
 	if err != nil || len(rates) == 0 {
-		e.failedUntil = time.Now().Add(httpRetryDelay(err, 30*time.Second))
+		if dbErr := deferUpstream(e.db, "exchange_retry", httpRetryDelay(err, 30*time.Second)); dbErr != nil {
+			log.Printf("Saving exchange retry deadline: %v", dbErr)
+		}
 		return nil, 0, errRateUnavailable
 	}
 	stamp = num(payload["timestamp"])

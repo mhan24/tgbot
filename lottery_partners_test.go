@@ -81,6 +81,53 @@ func TestPartnerPreviewWaitDoesNotDelayOtherDraws(t *testing.T) {
 	}
 }
 
+func TestMissingSigningPreviewRecoversAfterRestart(t *testing.T) {
+	f := newLotteryChatTest(t)
+	const partner = -100072
+	r := makePartnerLottery(t, f, []int64{partner}, 300, "")
+	f.api.errors = map[string]error{
+		"editMessageText": &APIError{Code: 400, Description: "Bad Request: message to edit not found"},
+		"sendMessage":     &APIError{Code: 403, Description: "Forbidden"},
+	}
+	f.tick()
+	f.start()
+	delete(f.api.errors, "sendMessage")
+	f.tick()
+	if len(f.api.requests["sendMessage"]) != 1 || len(f.api.requests["editMessageText"]) != 1 {
+		t.Fatal("a blocked creator was immediately retried after restart")
+	}
+	if _, err := f.b.db.Exec("UPDATE lottery_card_limits SET retry_at=0"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	posts := f.api.requests["sendMessage"]
+	if len(posts) != 2 || num(posts[1]["chat_id"]) != r.SourceChat || !strings.Contains(str(posts[1]["text"]), "sign_"+f.partnerToken(r.ID, partner)) {
+		t.Fatal("missing replacement notice with the outstanding signing link", posts)
+	}
+	f.start()
+	f.tick()
+	delete(f.api.errors, "editMessageText")
+	if _, err := f.b.db.Exec("UPDATE lottery_signings SET revision=revision+1 WHERE lottery=?", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	edits := f.api.requests["editMessageText"]
+	if len(edits) != 3 || num(edits[2]["message_id"]) != 2 || len(f.api.requests["sendMessage"]) != 2 {
+		t.Fatal("future updates must edit the saved replacement", edits)
+	}
+	// Expiry still closes the draw, even if the replacement preview was removed as well.
+	if _, err := f.b.db.Exec("UPDATE lottery_signings SET expires=1 WHERE lottery=?", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.api.errors["editMessageText"] = &APIError{Code: 400, Description: "Bad Request: message to edit not found"}
+	f.tick()
+	f.tick()
+	closed, err := f.b.lotteries.Get(r.Chat, r.ID)
+	if err != nil || closed.State != "cancelled" || len(f.api.requests["sendMessage"]) != 2 || len(f.api.requests["editMessageText"]) != 4 {
+		t.Fatal("an expired signing request was reposted or retried", closed.State, err)
+	}
+}
+
 func (a *partnerMock) Call(method string, p M) (any, error) {
 	chat := num(p["chat_id"])
 	switch method {
@@ -349,5 +396,41 @@ func TestPartnerDecisionReplaysReceiptAfterRestart(t *testing.T) {
 				t.Fatal("reapplied decision", rev, err)
 			}
 		})
+	}
+}
+
+func TestPartnerCanReviewKeywordAndDeclineWithoutPostingRights(t *testing.T) {
+	f := newLotteryChatTest(t)
+	a := &partnerMock{Telegram: f.api, channel: -10080000, posts: map[int64][]M{}, edits: map[int64][]M{}}
+	f.b.api = a
+	r := makePartnerLottery(t, f, []int64{a.channel}, 123, "<好运>")
+	token := f.partnerToken(r.ID, a.channel)
+	msg := M{"from": M{"id": 52}, "chat": M{"id": 52, "type": "private"}, "message_id": 11}
+	for _, canPost := range []bool{true, false} {
+		a.blockPost = !canPost
+		if err := f.b.partnerStart(msg, "sign_"+token); err != nil {
+			t.Fatal(err)
+		}
+		preview := a.posts[52][len(a.posts[52])-1]
+		if !strings.Contains(str(preview["text"]), "<code>&lt;好运&gt;</code>") || wizardButton(preview, "拒绝发布") != "sign:no:"+token {
+			t.Errorf("canPost=%v: missing keyword or refusal button: %v", canPost, preview)
+		}
+		if (wizardButton(preview, "同意联合发布") != "") != canPost {
+			t.Errorf("approval button does not match posting rights: %v", preview)
+		}
+	}
+	q := M{"id": "click", "from": msg["from"], "message": msg, "data": "sign:yes:" + token}
+	if err := f.b.partnerCallback(q); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.b.signingRequest(token); err != nil {
+		t.Fatal("accepted approval without posting rights", err)
+	}
+	q["data"] = "sign:no:" + token
+	if err := f.b.partnerCallback(q); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := f.b.lotteries.Get(f.b.group, r.ID); err != nil || r.State != "cancelled" {
+		t.Fatal(r.State, err)
 	}
 }
