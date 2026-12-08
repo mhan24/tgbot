@@ -122,21 +122,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     script.onerror = unavailable;
     script.onload = () => {
-      if (!window.turnstile?.ready) { unavailable(); return; }
-      window.turnstile.ready(() => {
-        try {
-          widgetId = window.turnstile.render(widget, {
-            sitekey: widget.dataset.sitekey, action: 'group_join', cData: challenge,
-            size: widget.clientWidth < 300 ? 'compact' : 'flexible',
-            callback(value) {
-              if (!again.hidden) status('');
-              token = value; again.hidden = true; update();
-            },
-            'expired-callback'() { token = ''; update(); },
-            'error-callback': unavailable
-          });
-        } catch { unavailable(); }
-      });
+      try {
+        widgetId = window.turnstile.render(widget, {
+          sitekey: widget.dataset.sitekey, action: 'group_join', cData: challenge,
+          size: widget.clientWidth < 300 ? 'compact' : 'flexible',
+          callback(value) {
+            if (!again.hidden) status('');
+            token = value; again.hidden = true; update();
+          },
+          'expired-callback'() { token = ''; update(); },
+          'error-callback': unavailable
+        });
+      } catch { unavailable(); }
     };
     document.head.append(script);
   }
