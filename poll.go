@@ -57,12 +57,8 @@ func (b *Bot) maintenance() {
 		run    func() error
 	}{
 		{"verification", time.Second, b.verification.Tick}, {"ads", time.Second, b.ads.Drain},
-		{"lottery", 5 * time.Second, b.lotteryTick},
-		{"user_cooldowns", questionCooldown, func() error {
+		{"user_cooldowns", time.Minute, func() error {
 			maps.DeleteFunc(b.toolLast, func(_ int64, last time.Time) bool { return now.Sub(last) >= toolCooldown })
-			b.chatAI.mu.Lock()
-			defer b.chatAI.mu.Unlock()
-			maps.DeleteFunc(b.chatAI.last, func(_ int64, last time.Time) bool { return now.Sub(last) >= questionCooldown })
 			return nil
 		}},
 		{"processed", 10 * time.Minute, func() error {
@@ -264,11 +260,10 @@ func (b *Bot) run(ctx context.Context) error {
 	stopped := make(chan error, 1)
 	go func() { err := server.Serve(listener); stopped <- err; cancel() }()
 	log.Printf("Started %s", b.status())
-	b.ai.ctx = ctx
+	b.ads.ctx = ctx
 	err = b.poll(ctx)
 	cancel()
 	server.Close()
-	b.chatAI.workers.Wait()
 	if serveErr := <-stopped; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("verification HTTP: %w", serveErr)
 	}

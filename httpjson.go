@@ -20,6 +20,17 @@ func str(v any) string { s, _ := v.(string); return s }
 func flag(v any) bool  { b, _ := v.(bool); return b }
 func list(v any) []any { a, _ := v.([]any); return a }
 
+func clipRunes(text string, limit int) string {
+	count := 0
+	for i := range text {
+		if count == limit {
+			return text[:i]
+		}
+		count++
+	}
+	return text
+}
+
 func num(v any) int64 {
 	switch n := v.(type) {
 	case json.Number:

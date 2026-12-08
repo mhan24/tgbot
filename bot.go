@@ -26,13 +26,9 @@ type Bot struct {
 	aliases                                        []string
 	verifySeconds                                  int
 	verification                                   *Verification
-	ai                                             *AI
-	chatAI                                         *ChatAI
 	ads                                            *AdGuard
 	exchange                                       *Exchange
 	bin                                            *BinLookup
-	lotteries                                      *lotteryStore
-	lastLotteryChecked                             int64
 	awaitingCheckpoint                             int64
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
@@ -81,7 +77,6 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 	if b.groupLabel == "" {
 		b.groupLabel = cfg["GROUP_ID"]
 	}
-	b.ai = newAI(cfg)
 	return b, nil
 }
 
@@ -103,10 +98,6 @@ CREATE INDEX IF NOT EXISTS audit_at ON audit(at);`)
 	if b.bin, err = NewBinLookup(db); err != nil {
 		return err
 	}
-	if b.lotteries, err = newLotteryStore(db); err != nil {
-		return err
-	}
-	b.chatAI = newChatAI(b)
 	if b.ads, err = newAdGuard(b); err != nil {
 		return err
 	}
@@ -284,23 +275,16 @@ func (b *Bot) identify() error {
 	return nil
 }
 func (b *Bot) status() string {
-	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds ai=%t/%s search=%t adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, b.ai.Enabled(), b.ai.Model, b.ai.SearchEnabled(), b.ai.AdEnabled())
+	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, b.ads.Enabled())
 }
 
 func (b *Bot) helpText() string {
 	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
-	text += "<b>群抽奖</b>\n/create — 管理员分步设置奖品、报名方式和开奖条件，再填写发布群、发布频道并选择是否置顶。\n/points — 查看发言积分和可用余额\n/winlist — 查看进度或中奖名单\n/cancel — 放弃当前草稿，或发送 /cancel 编号 取消抽奖\n\n"
 	text += "<b>广告检查</b>\n机器人会检查成员简介中的指定推广链接。\n"
 	if b.ads.Enabled() {
 		text += "群消息会自动检查，判定为广告的消息会被删除并警告。累计 3 次警告将被移出本群。\n"
 	}
-	text += "/whitelist — 管理广告检查的豁免名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）\n\n"
-	if b.ai.Enabled() {
-		text += "<b>AI 问答</b>\n群里 @" + html.EscapeString(b.username) + " 直接提问，可附图或引用图片。"
-		if b.ai.SearchEnabled() {
-			text += "需要时可联网搜索。"
-		}
-	}
+	text += "/whitelist — 管理广告检查的豁免名单（群主和管理员可用）\n/clearwarn — 清空广告警告（群主和管理员可用）"
 	return strings.TrimSpace(text)
 }
 func (b *Bot) matchesUsername(name string) bool {
@@ -337,28 +321,13 @@ func (b *Bot) commandName(message M) (name string, addressedElsewhere bool) {
 func (b *Bot) handle(update M) error {
 	if query := obj(update["callback_query"]); query != nil {
 		if num(obj(obj(query["message"])["chat"])["id"]) == b.group {
-			if err := b.ads.observeProfile(query); err != nil {
-				return err
-			}
+			return b.ads.observeProfile(query)
 		}
-		data := str(query["data"])
-		if strings.HasPrefix(data, "sign:") {
-			return b.partnerCallback(query)
-		}
-		if strings.HasPrefix(data, "lottery:boost:") {
-			return b.lotteryActivityCallback(query)
-		}
-		if action, ok := strings.CutPrefix(str(query["data"]), draftButtonPrefix); ok {
-			return b.draftCallback(query, action)
-		}
-		return b.lotteryCallback(query)
+		return nil
 	}
 	if req := obj(update["chat_join_request"]); req != nil {
 		if num(obj(req["chat"])["id"]) != b.group {
 			return nil
-		}
-		if err := b.lotteryReferralRequest(req); err != nil {
-			return err
 		}
 		user := obj(req["from"])
 		chat := num(req["user_chat_id"])
@@ -370,9 +339,6 @@ func (b *Bot) handle(update M) error {
 	if event := obj(update["chat_member"]); event != nil {
 		if num(obj(event["chat"])["id"]) != b.group {
 			return nil
-		}
-		if err := b.lotteryMembershipEvent(event); err != nil {
-			return err
 		}
 		old, newMember := obj(event["old_chat_member"]), obj(event["new_chat_member"])
 		user := obj(newMember["user"])
@@ -396,7 +362,6 @@ func (b *Bot) handle(update M) error {
 			if err := b.ads.observeProfile(msg); err != nil {
 				return err
 			}
-			b.chatAI.remember(msg, true)
 			return b.ads.Submit(msg)
 		}
 		return nil
@@ -407,15 +372,7 @@ func (b *Bot) handle(update M) error {
 		return b.message(msg, true)
 	}
 	if num(chat["id"]) != b.group {
-		if msg == nil {
-			return nil
-		}
-		keyword, err := b.matchLotteryKeyword(msg)
-		if err != nil {
-			return err
-		}
-		_, err = b.lotteryPlayMessage(msg, keyword)
-		return err
+		return nil
 	}
 	return b.message(msg, false)
 }
@@ -425,23 +382,12 @@ func (b *Bot) message(msg M, private bool) error {
 	sender := obj(msg["from"])
 	uid := num(sender["id"])
 	name, addressedElsewhere := b.commandName(msg)
-	var keywordDraw lotteryRecord
 	if !private {
 		if err := b.ads.observeProfile(msg); err != nil {
 			return err
 		}
-		var err error
-		if name == "" {
-			keywordDraw, err = b.matchLotteryKeyword(msg)
-			if err != nil {
-				return err
-			}
-		}
-		// Plain entries repeat the admin's own words. Rich messages may include links.
-		if keywordDraw.ID == 0 || msg["entities"] != nil || msg["link_preview_options"] != nil || msg["reply_markup"] != nil {
-			if err = b.ads.Submit(msg); err != nil {
-				return err
-			}
+		if err := b.ads.Submit(msg); err != nil {
+			return err
 		}
 		if msg["sender_chat"] != nil {
 			return nil
@@ -479,18 +425,12 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 		words := strings.Fields(str(msg["text"]))
 		if len(words) == 2 && uid == chat {
-			if strings.HasPrefix(words[1], "sign_") {
-				return b.partnerStart(msg, words[1])
-			}
-			if handled, err := b.lotteryActivityStart(uid, words[1]); handled || err != nil {
-				return err
-			}
 			handled, err := b.verification.OpenPrivate(uid, chat, words[1])
 			if handled || err != nil {
 				return err
 			}
 		}
-		return b.commandReply(msg, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。\n群管理员可发送 /create 分步创建抽奖。发送 /help 查看完整说明。")
+		return b.commandReply(msg, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。发送 /help 查看完整说明。")
 	}
 	if !private {
 		pending, err := b.verification.Pending(uid)
@@ -499,10 +439,6 @@ func (b *Bot) message(msg M, private bool) error {
 		}
 	}
 	switch name {
-	case "/points":
-		return b.lotteryPoints(msg)
-	case "/create", "/winlist", "/cancel":
-		return b.lotteryCommand(msg, name, strings.Fields(str(msg["text"]))[1:])
 	case "/rate", "/bin":
 		now := time.Now()
 		if now.Sub(b.toolLast[uid]) < toolCooldown {
@@ -525,21 +461,6 @@ func (b *Bot) message(msg M, private bool) error {
 	case "/whitelist", "/clearwarn":
 		return b.ads.Command(msg, name)
 	case "":
-		if handled, err := b.draftInput(msg, private); handled || err != nil {
-			return err
-		}
-		if !private {
-			if handled, err := b.lotteryPlayMessage(msg, keywordDraw); handled || err != nil {
-				return err
-			}
-			b.chatAI.remember(msg, false)
-			if err := b.recordLotteryMessage(msg); err != nil {
-				return err
-			}
-			if question, ok := b.chatAI.MentionQuestion(msg); ok {
-				return b.chatAI.Reply(msg, question)
-			}
-		}
 		return nil
 	default:
 		return b.commandReply(msg, "尚未提供这个命令，发送 /help 查看可用功能。")

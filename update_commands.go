@@ -15,10 +15,6 @@ var commandMenu = []struct{ name, description string }{
 	{"bin", "查询卡 BIN 信息，例如 /bin 45717360"},
 	{"whitelist", "广告白名单：add / remove / list（仅管理员）"},
 	{"clearwarn", "清空成员的广告警告（仅管理员）"},
-	{"create", "创建抽奖，选择发布群、频道及是否置顶报名卡（管理员）"},
-	{"points", "查看发言积分和可用余额"},
-	{"winlist", "查看抽奖进度或中奖名单"},
-	{"cancel", "放弃当前草稿，或按编号取消抽奖（仅管理员）"},
 }
 
 func updateCommands(api Telegram, group int64) error {

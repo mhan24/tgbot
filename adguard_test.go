@@ -44,7 +44,7 @@ func (*adTestTelegram) Download(string) ([]byte, error) { return nil, nil }
 
 func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	f := makeVerificationFixture(t)
-	f.v.b.ai.typesafeKey = "test"
+	f.v.b.ads.typesafeKey = "test"
 	g := f.v.b.ads
 	enqueue := func(id, uid int64) {
 		f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,?,?,'','ad',1,0)", g.b.group, id, uid)
@@ -107,7 +107,7 @@ func TestAdModerationAndWhitelist(t *testing.T) {
 	defer b.ads.Close()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"answers":{"is_ad":{"noul":0.98}}}`) }))
 	defer s.Close()
-	b.ai.judgeURL = s.URL
+	b.ads.judgeURL = s.URL
 	message := M{"chat": M{"id": int64(-1)}, "from": M{"id": int64(3), "first_name": "<&"}, "text": "ad"}
 	publish := func(id int) {
 		t.Helper()
@@ -180,7 +180,7 @@ func TestAdActionFloodWaitAcrossMembers(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			f := makeVerificationFixture(t)
 			b := f.v.b
-			b.ai.typesafeKey = "fixture"
+			b.ads.typesafeKey = "fixture"
 			for uid := 2; uid <= 4; uid++ {
 				f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(?,2,0)", uid)
 				f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,?,?,'','ad',1,0)", b.group, uid, uid)
@@ -273,7 +273,7 @@ func TestAdDeletionAfterRightsReturn(t *testing.T) {
 func TestAdMessageSpecificRefusalExpires(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	b.ai.typesafeKey = "test"
+	b.ads.typesafeKey = "test"
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at,expires) VALUES(?,1,2,'','ad',1,0,unixepoch()+3600),(?,2,3,'','ad',1,0,unixepoch()+3600)", b.group, b.group)
 	f.api.errors["deleteMessage"] = &APIError{Code: 400, Description: "Bad Request: message can't be deleted"}
 	if err := b.ads.Drain(); err != nil {
@@ -299,7 +299,7 @@ func TestAdMessageSpecificRefusalExpires(t *testing.T) {
 
 func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	f := makeVerificationFixture(t)
-	f.v.b.ai.typesafeKey = "test"
+	f.v.b.ads.typesafeKey = "test"
 	job := adJob{id: 20, uid: 2}
 	f.api.errors["deleteMessage"] = &APIError{Code: 403}
 	if err := f.v.b.ads.punish(t.Context(), job, 1); err != nil {
@@ -355,7 +355,7 @@ func TestAdRecoveryRespectsExemptions(t *testing.T) {
 	if err := f.v.b.ads.Drain(); err != nil || len(f.api.requests["getChatMember"]) != 0 {
 		t.Fatal("disabled moderation processed a previous removal", err)
 	}
-	f.v.b.ai.typesafeKey = "test"
+	f.v.b.ads.typesafeKey = "test"
 	for _, status := range []string{"whitelisted", "administrator", "left", "kicked"} {
 		f.exec("INSERT OR REPLACE INTO ad_warnings VALUES(2,3,0)")
 		f.api.groupStatus = status
@@ -382,7 +382,7 @@ func TestAdRecoveryRespectsExemptions(t *testing.T) {
 func TestAdPendingActionsUseCurrentThresholdAfterRestart(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'','ad',0.96,0),(?,2,3,'','ad',0.99,0)", b.group, b.group)
 	b.cfg["AD_THRESHOLD"] = "0.99"
 	restarted, err := newAdGuard(b)
@@ -471,7 +471,7 @@ func TestAdWarningRequiresMatchingMemberAndConfirmedDeletion(t *testing.T) {
 
 func TestPendingAdNoticeFailureDoesNotDelayRemoval(t *testing.T) {
 	f := makeVerificationFixture(t)
-	f.v.b.ai.typesafeKey = "test"
+	f.v.b.ads.typesafeKey = "test"
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'A','ad',1,0)", f.v.b.group)
 	f.exec("INSERT INTO ad_warnings VALUES(3,3,0)")
 	f.api.errors["sendMessage"] = &APIError{Code: 429, RetryAfter: 120}
@@ -620,7 +620,7 @@ func TestAdMessageIncludesHiddenLinksAndCaptionlessButtons(t *testing.T) {
 func TestAdReviewBacklogAndPreviousDecisionsSurviveRestart(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	f.exec("DROP TABLE ad_pending_checks")
 	f.exec(`CREATE TABLE ad_pending_checks(chat INTEGER,message INTEGER,uid INTEGER,name TEXT,text TEXT,score REAL,retry_at INTEGER,PRIMARY KEY(chat,message)) WITHOUT ROWID`)
 	f.exec("INSERT INTO ad_pending_checks VALUES(?,99,99,'','previous version',1,0)", b.group)
@@ -645,7 +645,7 @@ func TestAdReviewBacklogAndPreviousDecisionsSurviveRestart(t *testing.T) {
 		fmt.Fprint(w, `{"answers":{"is_ad":{"noul":0.1}}}`)
 	}))
 	defer server.Close()
-	b.ai.judgeURL = server.URL
+	b.ads.judgeURL = server.URL
 	restarted, err := newAdGuard(b)
 	if err != nil {
 		t.Fatal(err)
@@ -669,7 +669,7 @@ func TestAdReviewBacklogAndPreviousDecisionsSurviveRestart(t *testing.T) {
 func TestAdClassifierRetriesAndIgnoresSupersededVerdicts(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b, g := f.v.b, f.v.b.ads
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	g.start.Do(func() {})
 	responses := make(chan chan string)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -691,7 +691,7 @@ func TestAdClassifierRetriesAndIgnoresSupersededVerdicts(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	b.ai.judgeURL = server.URL
+	b.ads.judgeURL = server.URL
 	msg := M{"chat": M{"id": b.group}, "message_id": 7, "from": M{"id": 2}, "text": "first"}
 	submit := func() {
 		t.Helper()
@@ -755,7 +755,7 @@ func TestAdClassifierRetriesAndIgnoresSupersededVerdicts(t *testing.T) {
 func TestAdNoticeRetrySurvivesRestartWithoutRepeatingPenalty(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'A','ad',1,0),(?,2,3,'B','ad',1,0)", b.group, b.group)
 	f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(3,2,0)")
 	f.api.errors["sendMessage"] = &APIError{Code: 429, RetryAfter: 120}
@@ -801,7 +801,7 @@ func TestAdNoticeRetrySurvivesRestartWithoutRepeatingPenalty(t *testing.T) {
 func TestAdEditsInvalidateStoredVerdictsAndLeases(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b, g := f.v.b, f.v.b.ads
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	g.start.Do(func() {})
 	msg := M{"chat": M{"id": b.group}, "message_id": 8, "from": M{"id": 2}, "edit_date": time.Now().Unix()}
 	original := strings.Repeat("a", 200)
@@ -830,7 +830,7 @@ func TestAdEditsInvalidateStoredVerdictsAndLeases(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	b.ai.judgeURL = server.URL
+	b.ads.judgeURL = server.URL
 	done := make(chan error, 2)
 	claim := func() chan string {
 		t.Helper()
@@ -878,7 +878,7 @@ func (a *slowAdTelegram) CallContext(ctx context.Context, method string, p M) (a
 func TestAdWorkBudgetsLeaveOtherActionsAvailable(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	b.ai.typesafeKey = "fixture"
+	b.ads.typesafeKey = "fixture"
 	api := &slowAdTelegram{verificationTelegram: f.api}
 	b.api = api
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'','ad',1,0),(?,2,2,'','ad',1,0)", b.group, b.group)
@@ -900,14 +900,10 @@ func TestAdDisabledStillDeliversOutstandingNotice(t *testing.T) {
 func TestMemberProfileQueueRestoresKnownGroupMembersOnce(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	f.exec("INSERT INTO lottery_accounts VALUES(?,2,1,1,x'',1,1),(?,3,1,1,x'',1,1),(?,9,1,1,x'',1,1)", b.group, b.group, b.channel)
-	f.exec("INSERT INTO lottery_known_members VALUES(?,3,0),(?,4,1),(?,5,1),(?,8,1)", b.group, b.group, b.group, b.channel)
 	f.exec("INSERT INTO ad_whitelist VALUES(5,'member',1,0)")
 	f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state) VALUES(6,?,'member','',0,'passed'),(7,?,'member','',0,'passed')", b.group, b.channel)
 	f.exec("INSERT INTO verification(uid,chat,kind,nonce,expires,state,approved) VALUES(12,12,'request','',0,'passed',1),(13,13,'request','',0,'passed',0)")
 	f.exec("INSERT INTO ad_warnings VALUES(14,1,0)")
-	f.exec("INSERT INTO lotteries(id,chat,source_chat,source,prize,slots,deadline,target) VALUES(1,?,?,12,'test',1,0,2)", b.group, b.group)
-	f.exec("INSERT INTO lottery_entries VALUES(1,11,'player',1)")
 	f.exec(`CREATE TRIGGER stop_sweep BEFORE INSERT ON meta WHEN NEW.key='member_profiles_seeded'
 		BEGIN SELECT RAISE(ABORT,'cannot save completion'); END`)
 	var count int
@@ -922,7 +918,7 @@ func TestMemberProfileQueueRestoresKnownGroupMembersOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ids string
-	if err := f.db.QueryRow("SELECT group_concat(uid,',') FROM (SELECT uid FROM member_profile_checks ORDER BY uid)").Scan(&ids); err != nil || ids != "2,4,6,11,12,14" {
+	if err := f.db.QueryRow("SELECT group_concat(uid,',') FROM (SELECT uid FROM member_profile_checks ORDER BY uid)").Scan(&ids); err != nil || ids != "6,12,14" {
 		t.Fatalf("restored group members=%s err=%v", ids, err)
 	}
 	f.exec("DELETE FROM member_profile_checks")

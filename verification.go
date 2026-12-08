@@ -267,7 +267,7 @@ func (v *Verification) admitHuman(user M, kind string, chat int64, bio string, r
 	pending := row != nil && row.state == "challenge" && row.kind == kind
 	if !white && !settled && !pending && v.b.ads.Enabled() {
 		name := strings.TrimSpace(str(user["first_name"]) + " " + str(user["last_name"]))
-		if score, ok := v.b.ai.ProfileAdScore(name, bio); ok && score >= v.b.ads.threshold {
+		if score, ok := v.b.ads.ProfileAdScore(name, bio); ok && score >= v.b.ads.threshold {
 			return v.reject(uid, chat, kind, "reject_ad_profile", fmt.Sprintf("%.3f", score), row, requestDate)
 		}
 	}
