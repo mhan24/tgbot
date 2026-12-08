@@ -278,12 +278,12 @@ func TestDatabaseBoundToTelegramIdentity(t *testing.T) {
 	if err := b.poll(ctx); err == nil {
 		t.Fatal("wrong bot could consume the original bot's updates")
 	}
-	f.exec("INSERT INTO lottery_card_limits(chat,retry_at) VALUES(-77,1)")
+	f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(-77,1,1)")
 	if err := b.run(ctx); err == nil {
 		t.Fatal("wrong bot started")
 	}
 	var preserved bool
-	if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM lottery_card_limits WHERE chat=-77)").Scan(&preserved); err != nil || !preserved {
+	if err := f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM ad_warnings WHERE uid=-77)").Scan(&preserved); err != nil || !preserved {
 		t.Fatal("wrong bot changed stored data during startup", err)
 	}
 }
@@ -435,7 +435,7 @@ func TestAdmissionLookupOutageDoesNotAcknowledgeJoin(t *testing.T) {
 func TestCommandRepliesStayInTopic(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
-	for i, command := range []string{"/help@BOT", "/bin", "/rate", "/points", "/winlist", "/create", "/clearwarn", "/start", "/unknown"} {
+	for i, command := range []string{"/help@BOT", "/bin", "/rate", "/clearwarn", "/start", "/unknown"} {
 		msg := M{"chat": M{"id": b.group, "type": "supergroup"}, "from": M{"id": 100 + i},
 			"text": command, "is_topic_message": true, "message_thread_id": 78}
 		sent := len(f.api.requests["sendMessage"])
@@ -454,26 +454,6 @@ func TestCommandRepliesStayInTopic(t *testing.T) {
 	calls := f.api.requests["sendMessage"]
 	if calls[len(calls)-1]["message_thread_id"] != nil {
 		t.Fatal("thread ID of an ordinary reply used as a forum topic")
-	}
-}
-
-func TestForeignCommandLeavesDraftAndActivityAlone(t *testing.T) {
-	f := makeVerificationFixture(t)
-	b := f.v.b
-	f.exec("INSERT INTO lottery_drafts(chat,owner,source,prompt) VALUES(42,42,1,2),(?,42,1,2)", b.group)
-	for _, chat := range []M{{"id": 42, "type": "private"}, {"id": b.group, "type": "supergroup"}} {
-		msg := M{"chat": chat, "from": M{"id": 42}, "message_id": 3, "text": "/start@ElsewhereBot",
-			"reply_to_message": M{"message_id": 2, "from": M{"id": b.botID}}}
-		if err := b.handle(M{"message": msg}); err != nil {
-			t.Fatal(err)
-		}
-		draft, err := b.lotteries.Draft(num(chat["id"]), 42)
-		if err != nil || draft.Step != "prize" || draft.Prize != "" {
-			t.Fatal("command for another bot changed draft", draft.Step, err)
-		}
-	}
-	if len(f.api.requests["sendMessage"]) != 0 {
-		t.Fatal("answered a command addressed to another bot")
 	}
 }
 
@@ -550,70 +530,50 @@ func TestMaintenanceExpiresOnlyElapsedUserCooldowns(t *testing.T) {
 	now := time.Now()
 	for uid := int64(10); uid < 610; uid++ {
 		b.toolLast[uid] = now.Add(-4 * time.Second)
-		b.chatAI.last[uid] = now.Add(-16 * time.Second)
 	}
-	b.toolLast[1], b.chatAI.last[1] = now, now
+	b.toolLast[1] = now
 	b.maintenance()
-	if len(b.toolLast) != 1 || len(b.chatAI.last) != 1 || b.toolLast[1] != now || b.chatAI.last[1] != now {
-		t.Fatalf("remaining cooldowns: tools=%d questions=%d", len(b.toolLast), len(b.chatAI.last))
+	if len(b.toolLast) != 1 || b.toolLast[1] != now {
+		t.Fatalf("remaining cooldowns: tools=%d", len(b.toolLast))
 	}
 }
 
 func TestForwardedCommandsPreserveWarnings(t *testing.T) {
-	f := newLotteryChatTest(t)
-	if _, err := f.b.db.Exec("INSERT INTO ad_warnings(uid,count,at) VALUES(42,2,0)"); err != nil {
-		t.Fatal(err)
-	}
-	for _, chat := range []M{{"id": 1, "type": "private"}, {"id": f.b.group, "type": "supergroup"}} {
+	f := makeVerificationFixture(t)
+	b := f.v.b
+	f.api.groupStatus = "administrator"
+	f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(42,2,0)")
+	id := int64(1000)
+	for _, chat := range []M{{"id": 1, "type": "private"}, {"id": b.group, "type": "supergroup"}} {
 		for _, origin := range []M{{"forward_origin": M{"type": "hidden_user"}}, {"forward_date": 1}, {"is_automatic_forward": true}} {
-			msg := M{"chat": chat, "from": M{"id": 1}, "message_id": 1000 + f.seq, "text": "/clearwarn all"}
+			id++
+			msg := M{"chat": chat, "from": M{"id": 1}, "message_id": id, "text": "/clearwarn all"}
 			for key, value := range origin {
 				msg[key] = value
 			}
-			f.route(M{"message": msg})
+			if err := b.handle(M{"message": msg}); err != nil {
+				t.Fatal(err)
+			}
 			var count int
-			if err := f.b.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=42").Scan(&count); err != nil || count != 2 {
+			if err := b.db.QueryRow("SELECT count FROM ad_warnings WHERE uid=42").Scan(&count); err != nil || count != 2 {
 				t.Fatalf("forwarded command changed warnings (%v, %v): count=%d err=%v", chat["type"], origin, count, err)
 			}
 		}
 	}
-	f.command(1, 1, "/clearwarn all")
-	var rows int
-	if err := f.b.db.QueryRow("SELECT count(*) FROM ad_warnings").Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("direct command left %d rows: %v", rows, err)
+	id++
+	if err := b.handle(M{"message": M{"chat": M{"id": 1, "type": "private"}, "from": M{"id": 1}, "message_id": id, "text": "/clearwarn all"}}); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestInlineBotMessagesLeaveAdminDraftAlone(t *testing.T) {
-	f := newLotteryChatTest(t)
-	for _, chat := range []M{{"id": 1, "type": "private"}, {"id": f.b.group, "type": "supergroup"}} {
-		id := num(chat["id"])
-		f.command(1, id, "/create")
-		draft, err := f.b.lotteries.Draft(id, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, text := range []string{"/cancel", "内联结果"} {
-			f.route(M{"message": M{"message_id": 1000 + f.seq, "chat": chat, "from": M{"id": 1}, "text": text,
-				"via_bot": M{"id": 99, "is_bot": true}, "reply_to_message": M{"message_id": draft.Prompt, "from": M{"id": f.b.botID}},
-			}})
-			got, err := f.b.lotteries.Draft(id, 1)
-			if err != nil || got.Step != "prize" || got.Prompt != draft.Prompt {
-				t.Errorf("%s inline result %q changed draft: step=%q prompt=%d err=%v", chat["type"], text, got.Step, got.Prompt, err)
-			}
-		}
-		f.wizardReply(1, id, draft.Prompt, "月卡")
-		got, err := f.b.lotteries.Draft(id, 1)
-		if err != nil || got.Step != "slots" || got.Prize != "月卡" {
-			t.Fatalf("direct reply did not advance the draft: %+v, %v", got, err)
-		}
+	var rows int
+	if err := b.db.QueryRow("SELECT count(*) FROM ad_warnings").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("direct command left %d rows: %v", rows, err)
 	}
 }
 
 func TestHelpExplainsWhitelistWithoutClassifier(t *testing.T) {
 	f := makeVerificationFixture(t)
 	for _, key := range []string{"", "fixture"} {
-		f.v.b.ai.typesafeKey = key
+		f.v.b.ads.typesafeKey = key
 		help := f.v.b.helpText()
 		if !strings.Contains(help, "/whitelist") || !strings.Contains(help, "简介") || !strings.Contains(help, "/clearwarn") ||
 			strings.Contains(help, "累计 3 次") != (key != "") {

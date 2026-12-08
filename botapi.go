@@ -19,6 +19,8 @@ type Telegram interface {
 	Download(filePath string) ([]byte, error)
 }
 
+const maxDownloadBytes = 5 * 1024 * 1024
+
 type TelegramAPI struct {
 	base, fileBase string
 	client         *http.Client
@@ -234,12 +236,12 @@ func (a *TelegramAPI) DownloadContext(ctx context.Context, filePath string) ([]b
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, &APIError{"download", res.StatusCode, "File download failed", 5}
 	}
-	// AI attachments are limited to 5 MiB even when Telegram did not report a size.
-	b, err := io.ReadAll(io.LimitReader(res.Body, maxAIImageBytes+1))
+	// Attachments are limited to 5 MiB even when Telegram did not report a size.
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxDownloadBytes+1))
 	if err != nil {
 		return nil, &APIError{"download", 503, "File download failed", 5}
 	}
-	if len(b) > maxAIImageBytes {
+	if len(b) > maxDownloadBytes {
 		return nil, &APIError{"download", 413, "File exceeds image size limit", 5}
 	}
 	return b, nil

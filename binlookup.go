@@ -222,17 +222,21 @@ func (p binPayload) format(number string) (string, error) {
 		commercial = mark(binCommercial.MatchString(p.Brand))
 	}
 	lines := []string{"💳 卡头检测",
-		fmt.Sprintf("🔢卡头：%s 🔳品牌：%s", number, show(binTitle(p.Scheme))),
-		fmt.Sprintf("🔖类型：%s 💹等级：%s", show(kind), show(binTitle(binLevels.FindString(p.Brand)))),
-		fmt.Sprintf("🗺国家：%s %s（%s） 💸货币：%s", html.EscapeString(p.Emoji), show(country), html.EscapeString(alpha), show(currency)),
-		"🏦银行：" + show(p.BankName),
-		fmt.Sprintf("💰预付卡：%s 🧾商业卡：%s", prepaid, commercial),
+		fmt.Sprintf("🔢 卡头：%s", number),
+		fmt.Sprintf("🌐 品牌：%s", show(binTitle(p.Scheme))),
+		fmt.Sprintf("🔖 类型：%s", show(kind)),
+		fmt.Sprintf("💎 等级：%s", show(binTitle(binLevels.FindString(p.Brand)))),
+		fmt.Sprintf("🌍 国家：%s %s（%s）", html.EscapeString(p.Emoji), show(country), html.EscapeString(alpha)),
+		fmt.Sprintf("💱 货币：%s", show(currency)),
+		"🏦 银行：" + show(p.BankName),
+		fmt.Sprintf("💰 预付卡：%s", prepaid),
+		fmt.Sprintf("🧾 商业卡：%s", commercial),
 	}
 	if p.BankURL != "" {
-		lines = append(lines, "发卡行网址："+show(p.BankURL))
+		lines = append(lines, "🔗 发卡行网址："+show(p.BankURL))
 	}
 	if p.BankPhone != "" {
-		lines = append(lines, "发卡行电话："+show(p.BankPhone))
+		lines = append(lines, "☎️ 发卡行电话："+show(p.BankPhone))
 	}
 	return strings.Join(lines, "\n"), nil
 }

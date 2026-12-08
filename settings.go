@@ -21,7 +21,6 @@ const databasePath = "/var/lib/tgbot/bot.sqlite3"
 
 const (
 	minVerifySeconds, maxVerifySeconds = 30, 300
-	minAISeconds, maxAISeconds         = 10, 180
 	minAdThreshold, maxAdThreshold     = 0.5, 0.99
 )
 
@@ -38,10 +37,8 @@ var options = map[string]settingOption{
 	"TURNSTILE_SITE_KEY":   {required: true},
 	"TURNSTILE_SECRET_KEY": {required: true, secret: true},
 	"TELEGRAM_GROUP":       {}, "VERIFY_SECONDS": {},
-	"AI_API_BASE": {}, "AI_API_KEY": {secret: true}, "AI_MODEL": {},
-	"AI_TIMEOUT": {}, "AI_PROMPT": {}, "AI_THINKING_STICKER": {},
-	"EXA_API_KEY": {secret: true}, "TYPESAFE_API_KEY": {secret: true},
-	"TYPESAFE_MODEL": {}, "AD_THRESHOLD": {},
+	"TYPESAFE_API_KEY": {secret: true},
+	"TYPESAFE_MODEL":   {}, "AD_THRESHOLD": {},
 }
 
 func openDB(path string, readonly bool) (*sql.DB, error) {
@@ -123,7 +120,7 @@ func validateNumericSettings(cfg map[string]string) error {
 	for _, setting := range []struct {
 		key      string
 		min, max int
-	}{{"VERIFY_SECONDS", minVerifySeconds, maxVerifySeconds}, {"AI_TIMEOUT", minAISeconds, maxAISeconds}} {
+	}{{"VERIFY_SECONDS", minVerifySeconds, maxVerifySeconds}} {
 		if raw := cfg[setting.key]; raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n < setting.min || n > setting.max {
@@ -184,9 +181,6 @@ func (b *Bot) bindPollingIdentity() (int64, error) {
 		return 0, err
 	}
 	if _, err := tx.Exec("INSERT OR IGNORE INTO meta(key,value) VALUES('start_time',?),('managed_group',?),('managed_bot',?)", time.Now().Unix(), b.group, b.botID); err != nil {
-		return 0, err
-	}
-	if err := b.refreshLotteryCardSettings(tx); err != nil {
 		return 0, err
 	}
 	var started int64

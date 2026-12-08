@@ -193,28 +193,22 @@ func TestVerificationProofAndAuditCommitTogether(t *testing.T) {
 	}
 }
 
-func TestMembershipLookupDuringAdmissionAndLottery(t *testing.T) {
+func TestMembershipLookupDuringAdmission(t *testing.T) {
 	f := makeVerificationFixture(t)
 	r := f.admit(2, "request", "")
-	draw := lotteryRecord{Chat: f.v.b.group}
 	for _, tc := range []struct {
 		code        int
 		description string
 		httpStatus  int
-		joinStatus  string
 	}{
-		{400, "Bad Request: USER_NOT_PARTICIPANT", 403, "ineligible"},
-		{400, "Bad Request: member list is inaccessible", 503, "unavailable"},
-		{400, "Bad Request: chat not found", 503, "unavailable"},
-		{403, "Forbidden: bot is not a member of the channel chat", 503, "unavailable"},
-		{503, "Network failure", 503, "unavailable"},
+		{400, "Bad Request: USER_NOT_PARTICIPANT", 403},
+		{400, "Bad Request: member list is inaccessible", 503},
+		{400, "Bad Request: chat not found", 503},
+		{403, "Forbidden: bot is not a member of the channel chat", 503},
+		{503, "Network failure", 503},
 	} {
 		f.api.errors["getChatMember"] = &APIError{Code: tc.code, Description: tc.description}
 		f.complete(r, tc.httpStatus)
-		got, err := f.v.b.joinLotteryMember(draw, M{"id": r.uid})
-		if got != tc.joinStatus || (err != nil) != (tc.joinStatus == "unavailable") {
-			t.Errorf("%s: join %q, err %v", tc.description, got, err)
-		}
 		if f.row(r.uid).state != "challenge" || len(f.api.requests["approveChatJoinRequest"]) != 0 {
 			t.Fatal("lookup failure consumed the challenge or approved the applicant")
 		}
@@ -1143,7 +1137,7 @@ func TestApplicationReplaysPreservePendingConclusion(t *testing.T) {
 				fmt.Fprint(w, `{"answers":{"is_ad_profile":{"noul":1}}}`)
 			}))
 			t.Cleanup(s.Close)
-			f.v.b.ai.typesafeKey, f.v.b.ai.judgeURL = "test", s.URL
+			f.v.b.ads.typesafeKey, f.v.b.ads.judgeURL = "test", s.URL
 		}
 		user := M{"id": 2}
 		admit := func(date int64, bio string) *verificationRow {

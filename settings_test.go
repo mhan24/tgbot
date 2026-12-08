@@ -79,21 +79,21 @@ func TestConfigurePersistsOnlyCompleteEdits(t *testing.T) {
 	if err := submit(nil, "my-secret-token\n-10\n-20\n\nhttps://v.example/join\nsite-key\nmy-secret-cf\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := submit([]string{"AI_MODEL", "GROUP_ID"}, "discarded\nnot-an-id\n"); err == nil {
+	if err := submit([]string{"TYPESAFE_MODEL", "GROUP_ID"}, "discarded\nnot-an-id\n"); err == nil {
 		t.Fatal("accepted invalid group")
 	}
 	for _, tc := range []struct{ key, value string }{{"GROUP_ID", "27"}, {"CHANNEL_ID", "-010"}, {"TELEGRAM_CHANNEL", "https://t.me/"}} {
-		if err := submit([]string{"AI_MODEL", tc.key}, "discarded\n"+tc.value+"\n"); err == nil {
+		if err := submit([]string{"TYPESAFE_MODEL", tc.key}, "discarded\n"+tc.value+"\n"); err == nil {
 			t.Fatal("accepted invalid setting", tc.key)
 		}
 	}
 	if err := submit([]string{"TURNSTILE_SECRET_KEY", "GROUP_ID"}, "discarded\n"); err == nil {
 		t.Fatal("accepted partial input")
 	}
-	if err := submit([]string{"AI_MODEL", "GROUP_ID"}, "new-model\n\n"); err != nil {
+	if err := submit([]string{"TYPESAFE_MODEL", "GROUP_ID"}, "new-model\n\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := submit([]string{"AI_MODEL"}, "-\n"); err != nil {
+	if err := submit([]string{"TYPESAFE_MODEL"}, "-\n"); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := openDB(path, true)
@@ -132,9 +132,9 @@ func TestTimingAndThresholdSettingsRejectInvalidValues(t *testing.T) {
 	}
 	for _, tc := range []struct{ key, raw string }{
 		{"AD_THRESHOLD", "95"}, {"AD_THRESHOLD", "NaN"}, {"AD_THRESHOLD", "-Inf"},
-		{"VERIFY_SECONDS", "900"}, {"VERIFY_SECONDS", "3m"}, {"AI_TIMEOUT", "5"},
+		{"VERIFY_SECONDS", "900"}, {"VERIFY_SECONDS", "3m"},
 	} {
-		changes := map[string]string{tc.key: tc.raw, "AI_MODEL": "must-roll-back"}
+		changes := map[string]string{tc.key: tc.raw, "TYPESAFE_MODEL": "must-roll-back"}
 		if err := saveSettings(db, changes, io.Discard); err == nil || !strings.Contains(err.Error(), tc.key) {
 			t.Fatalf("saved invalid %s", tc.key)
 		}
@@ -149,8 +149,8 @@ func TestTimingAndThresholdSettingsRejectInvalidValues(t *testing.T) {
 		t.Fatalf("invalid settings were partially committed: %v", err)
 	}
 	for _, settings := range []map[string]string{
-		{"AD_THRESHOLD": "0.5", "AI_TIMEOUT": "10", "VERIFY_SECONDS": "30"},
-		{"AD_THRESHOLD": "0.99", "AI_TIMEOUT": "180", "VERIFY_SECONDS": "300"},
+		{"AD_THRESHOLD": "0.5", "VERIFY_SECONDS": "30"},
+		{"AD_THRESHOLD": "0.99", "VERIFY_SECONDS": "300"},
 	} {
 		if err := saveSettings(db, settings, io.Discard); err != nil {
 			t.Fatal(err)
@@ -206,7 +206,7 @@ func TestGroupChangeProtectsAnInitializedDatabase(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); INSERT INTO meta VALUES('start_time','100')"); err != nil {
 		t.Fatal(err)
 	}
-	changes := map[string]string{"GROUP_ID": "-10", "AI_MODEL": "changed"}
+	changes := map[string]string{"GROUP_ID": "-10", "TYPESAFE_MODEL": "changed"}
 	if err := saveSettings(db, changes, io.Discard); err == nil {
 		t.Fatal("older live database could change groups")
 	}
@@ -220,7 +220,7 @@ func TestGroupChangeProtectsAnInitializedDatabase(t *testing.T) {
 		t.Fatal("same group with new channel", err)
 	}
 	cfg, err := readSettings(db)
-	if err != nil || cfg["GROUP_ID"] != "-11" || cfg["AI_MODEL"] != "" {
+	if err != nil || cfg["GROUP_ID"] != "-11" || cfg["TYPESAFE_MODEL"] != "" {
 		t.Fatal("failed group change was committed", err)
 	}
 	if _, err := db.Exec("UPDATE settings SET value='-14' WHERE key='GROUP_ID'"); err != nil {
@@ -293,18 +293,18 @@ func TestPreflightReportsBrokenReferencesBeforeContactingTelegram(t *testing.T) 
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(`INSERT INTO settings VALUES('GROUP_ID','-10');
-		CREATE TABLE lotteries(id INTEGER PRIMARY KEY);
-		CREATE TABLE lottery_entries(lottery INTEGER REFERENCES lotteries(id));
+		CREATE TABLE parents(id INTEGER PRIMARY KEY);
+		CREATE TABLE children(parent INTEGER REFERENCES parents(id));
 		PRAGMA foreign_keys=OFF;
-		INSERT INTO lottery_entries VALUES(77);
+		INSERT INTO children VALUES(77);
 		PRAGMA foreign_keys=ON`); err != nil {
 		t.Fatal(err)
 	}
-	if err := runCLI(path, []string{"--check"}); err == nil || !strings.Contains(err.Error(), "lottery_entries") {
-		t.Fatalf("preflight missed a broken lottery reference: %v", err)
+	if err := runCLI(path, []string{"--check"}); err == nil || !strings.Contains(err.Error(), "children") {
+		t.Fatalf("preflight missed a broken reference: %v", err)
 	}
 	var n int
-	if err := db.QueryRow("SELECT count(*) FROM lottery_entries").Scan(&n); err != nil || n != 1 {
+	if err := db.QueryRow("SELECT count(*) FROM children").Scan(&n); err != nil || n != 1 {
 		t.Fatal("preflight modified an entry", n, err)
 	}
 }
