@@ -275,7 +275,11 @@ func (b *Bot) identify() error {
 	return nil
 }
 func (b *Bot) status() string {
-	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, b.ads.Enabled())
+	adcheck := b.cfg["TYPESAFE_API_KEY"] != ""
+	if b.ads != nil {
+		adcheck = b.ads.Enabled()
+	}
+	return fmt.Sprintf("@%s group=%d channel=%d verify=%ds adcheck=%t", b.username, b.group, b.channel, b.verifySeconds, adcheck)
 }
 
 func (b *Bot) helpText() string {
