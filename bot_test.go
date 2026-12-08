@@ -581,3 +581,14 @@ func TestHelpExplainsWhitelistWithoutClassifier(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusWithoutInitializedStores(t *testing.T) {
+	b := &Bot{cfg: map[string]string{}, group: -1, channel: -2, verifySeconds: 30}
+	if got := b.status(); !strings.Contains(got, "adcheck=false") {
+		t.Fatal(got)
+	}
+	b.cfg["TYPESAFE_API_KEY"] = "key"
+	if got := b.status(); !strings.Contains(got, "adcheck=true") {
+		t.Fatal(got)
+	}
+}
