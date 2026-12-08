@@ -44,6 +44,7 @@ func (*adTestTelegram) Download(string) ([]byte, error) { return nil, nil }
 
 func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	f := makeVerificationFixture(t)
+	f.v.b.cfg["TYPESAFE_API_KEY"] = "test"
 	f.v.b.ads.typesafeKey = "test"
 	g := f.v.b.ads
 	enqueue := func(id, uid int64) {
@@ -180,6 +181,7 @@ func TestAdActionFloodWaitAcrossMembers(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			f := makeVerificationFixture(t)
 			b := f.v.b
+			b.cfg["TYPESAFE_API_KEY"] = "fixture"
 			b.ads.typesafeKey = "fixture"
 			for uid := 2; uid <= 4; uid++ {
 				f.exec("INSERT INTO ad_warnings(uid,count,at) VALUES(?,2,0)", uid)
@@ -299,6 +301,7 @@ func TestAdMessageSpecificRefusalExpires(t *testing.T) {
 
 func TestAdDecisionSurvivesRestartAndIgnoresStaleEdits(t *testing.T) {
 	f := makeVerificationFixture(t)
+	f.v.b.cfg["TYPESAFE_API_KEY"] = "test"
 	f.v.b.ads.typesafeKey = "test"
 	job := adJob{id: 20, uid: 2}
 	f.api.errors["deleteMessage"] = &APIError{Code: 403}
@@ -382,6 +385,7 @@ func TestAdRecoveryRespectsExemptions(t *testing.T) {
 func TestAdPendingActionsUseCurrentThresholdAfterRestart(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
+	b.cfg["TYPESAFE_API_KEY"] = "fixture"
 	b.ads.typesafeKey = "fixture"
 	f.exec("INSERT INTO ad_pending_checks(chat,message,uid,name,text,score,retry_at) VALUES(?,1,2,'','ad',0.96,0),(?,2,3,'','ad',0.99,0)", b.group, b.group)
 	b.cfg["AD_THRESHOLD"] = "0.99"
@@ -620,6 +624,7 @@ func TestAdMessageIncludesHiddenLinksAndCaptionlessButtons(t *testing.T) {
 func TestAdReviewBacklogAndPreviousDecisionsSurviveRestart(t *testing.T) {
 	f := makeVerificationFixture(t)
 	b := f.v.b
+	b.cfg["TYPESAFE_API_KEY"] = "fixture"
 	b.ads.typesafeKey = "fixture"
 	f.exec("DROP TABLE ad_pending_checks")
 	f.exec(`CREATE TABLE ad_pending_checks(chat INTEGER,message INTEGER,uid INTEGER,name TEXT,text TEXT,score REAL,retry_at INTEGER,PRIMARY KEY(chat,message)) WITHOUT ROWID`)
@@ -650,6 +655,7 @@ func TestAdReviewBacklogAndPreviousDecisionsSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.judgeURL = server.URL
 	defer restarted.Close()
 	deadline := time.Now().Add(5 * time.Second)
 	for restarted.Busy() {
