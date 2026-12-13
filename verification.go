@@ -65,6 +65,9 @@ func newVerification(b *Bot) (*Verification, error) {
 		restore_attempts INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
 		approve_attempts INTEGER NOT NULL DEFAULT 0, finish_attempts INTEGER NOT NULL DEFAULT 0,
 		retry_at INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
+	CREATE TABLE IF NOT EXISTS verification_web(
+		uid INTEGER PRIMARY KEY REFERENCES verification(uid) ON DELETE CASCADE,
+		nonce TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS verification_restrictions(
 		uid INTEGER PRIMARY KEY REFERENCES verification(uid) ON DELETE CASCADE,
 		permissions TEXT NOT NULL, until_date INTEGER NOT NULL);
@@ -78,7 +81,8 @@ func newVerification(b *Bot) (*Verification, error) {
 	if err := checkVerificationSchema(b.db); err != nil {
 		return nil, err
 	}
-	if _, err := b.db.Exec(`CREATE INDEX IF NOT EXISTS verification_due ON verification(retry_at) WHERE ` + verificationWork + `;
+	if _, err := b.db.Exec(`CREATE INDEX IF NOT EXISTS verification_nonce ON verification(nonce) WHERE state='challenge';
+		CREATE INDEX IF NOT EXISTS verification_due ON verification(retry_at) WHERE ` + verificationWork + `;
 		CREATE INDEX IF NOT EXISTS verification_passed_expiry ON verification(expires) WHERE state='passed'`); err != nil {
 		return nil, err
 	}
@@ -87,6 +91,9 @@ func newVerification(b *Bot) (*Verification, error) {
 
 func checkVerificationSchema(db *sql.DB) error {
 	if err := checkVerificationColumns(db, "verification", verifyColumns); err != nil {
+		return err
+	}
+	if err := checkVerificationColumns(db, "verification_web", "uid,nonce"); err != nil {
 		return err
 	}
 	if err := checkVerificationColumns(db, "verification_restrictions", "uid,permissions,until_date"); err != nil {
@@ -504,13 +511,43 @@ func (v *Verification) OpenPrivate(uid, chat int64, payload string) (bool, error
 	}
 	switch status, msg := r.challengeStatus(nonce); status {
 	case 0:
-		_, err = v.b.send(chat, "请先关注频道，再完成人机验证。", M{"reply_markup": v.keyboard(r, true)})
+		_, err = v.b.send(chat, privateWebInstructions, M{"reply_markup": v.keyboard(r, true)})
 	case 200:
 		_, err = v.b.send(chat, msg)
 	default:
 		_, err = v.b.send(chat, "这条验证链接已失效或属于其他成员，请打开你自己的入群验证卡片。")
 	}
 	return true, err
+}
+
+const webSolvedText = "请返回机器人私聊，在原验证卡片上点击「确认入群」。"
+const privateWebInstructions = "请先关注频道，打开网页完成计算题和人机验证，再回到这里点「确认入群」。网页无需登录，请勿转发链接。"
+
+// Recheck the live request in the write itself: Siteverify may take several seconds.
+const activeWebChallenge = `state='challenge' AND sent=1 AND expires>?
+	AND NOT EXISTS (SELECT 1 FROM verification_referral_bans WHERE uid=verification.uid)`
+
+func (v *Verification) webStatus(nonce string) (int64, bool, error) {
+	var uid int64
+	var solved bool
+	err := v.b.db.QueryRow(`SELECT uid, EXISTS(SELECT 1 FROM verification_web w
+		WHERE w.uid=verification.uid AND w.nonce=verification.nonce)
+		FROM verification WHERE nonce=? AND `+activeWebChallenge, nonce, time.Now().Unix()).Scan(&uid, &solved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return uid, solved, err
+}
+
+func (v *Verification) saveWebProof(uid int64, nonce string) (bool, error) {
+	res, err := v.b.db.Exec(`INSERT INTO verification_web(uid,nonce)
+		SELECT uid,nonce FROM verification WHERE uid=? AND nonce=? AND `+activeWebChallenge+`
+		ON CONFLICT(uid) DO UPDATE SET nonce=excluded.nonce`, uid, nonce, time.Now().Unix())
+	if err != nil {
+		return false, err
+	}
+	count, err := res.RowsAffected()
+	return count == 1, err
 }
 
 func (v *Verification) Complete(uid int64, nonce string) (int, string) {
@@ -551,6 +588,16 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 	if status, msg := r.challengeStatus(nonce); status != 0 {
 		return status, msg, nil
 	}
+	owner, solved, err := v.webStatus(nonce)
+	if err != nil {
+		return 0, "", err
+	}
+	if owner != uid {
+		return 410, expiredChallenge, nil
+	}
+	if !solved {
+		return 403, "请先打开网页完成计算题和人机验证，再点「确认入群」。", nil
+	}
 	following, subErr := v.b.activeMember(v.b.channel, uid)
 	releaseMute := false
 	if r.kind == "member" {
@@ -569,7 +616,7 @@ func (v *Verification) complete(uid int64, nonce string) (int, string, error) {
 		return 503, "暂时无法确认频道关注状态，请稍后重试。", nil
 	}
 	if !following {
-		return 403, "尚未检测到关注频道。请先关注频道，再重新验证。", nil
+		return 403, "尚未检测到关注频道。请先关注频道，再点「确认入群」。", nil
 	}
 	tx, err := v.b.db.Begin()
 	if err != nil {
@@ -860,6 +907,9 @@ func (v *Verification) deliver(r *verificationRow, member M) error {
 		}
 	}
 	text := fmt.Sprintf("<a href=\"tg://user?id=%d\">新成员</a>，请先关注频道，再完成人机验证。验证限时 %s。", r.uid, v.LimitText())
+	if r.kind == "request" {
+		text = privateWebInstructions + "验证限时 " + v.LimitText() + "。"
+	}
 	card, err := v.b.send(r.chat, text, M{"reply_markup": v.keyboard(r, r.kind == "request")})
 	if err != nil {
 		if verificationUpstreamUnavailable(err) {
@@ -1149,13 +1199,15 @@ func (v *Verification) keyboard(r *verificationRow, private bool) M {
 	if v.b.channelURL != "" {
 		rows = append(rows, []M{{"text": "① 关注频道", "url": v.b.channelURL}})
 	}
-	var button M
 	if private {
-		button = M{"text": "打开人机验证", "web_app": M{"url": v.b.turnstileURL + "?challenge=" + r.nonce}}
+		// Fragments stay out of HTTP request URLs and reverse proxy access logs.
+		link := v.b.turnstileURL + "#challenge=" + r.nonce + "&signature=" + webSignature(v.b.cfg["TELEGRAM_BOT_TOKEN"], r.nonce)
+		rows = append(rows, []M{{"text": "② 网页验证", "url": link}},
+			[]M{{"text": "③ 确认入群", "callback_data": "confirm_" + r.nonce}})
 	} else {
-		button = M{"text": "私聊完成人机验证", "url": "https://t.me/" + v.b.username + "?start=verify_" + r.nonce}
+		rows = append(rows, []M{{"text": "私聊完成人机验证", "url": "https://t.me/" + v.b.username + "?start=verify_" + r.nonce}})
 	}
-	return M{"inline_keyboard": append(rows, []M{button})}
+	return M{"inline_keyboard": rows}
 }
 func (v *Verification) editCard(r *verificationRow, text string) {
 	v.editCardContext(context.Background(), r, text)

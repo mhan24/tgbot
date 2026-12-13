@@ -73,20 +73,7 @@ func TestUpdateRoutingAndCheckpoint(t *testing.T) {
 	}
 }
 
-type waitingTelegram struct {
-	*verificationTelegram
-	polling chan struct{}
-}
-
-func (a *waitingTelegram) CallContext(ctx context.Context, method string, p M) (any, error) {
-	if method != "getUpdates" {
-		return a.Call(method, p)
-	}
-	close(a.polling)
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
+func TestPendingRequestRequiresPrivateConfirmationAfterRestart(t *testing.T) {
 	f := makeVerificationFixture(t)
 	update := M{"update_id": int64(7), "chat_join_request": M{"chat": M{"id": int64(-1001)}, "from": M{"id": int64(28), "first_name": "T"}, "user_chat_id": int64(80)}}
 	if err := f.v.b.checkpoint(update, 0); err != nil {
@@ -96,32 +83,30 @@ func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
 	if record == nil || record.chat != 80 || record.sent != true {
 		t.Fatal("request card was not sent to provided private chat")
 	}
-	mock := &waitingTelegram{f.api, make(chan struct{})}
-	b, err := newBot(f.db, verificationTestConfig(), mock)
-	if err != nil {
-		t.Fatal(err)
+	b := f.v.b
+	confirm := func(uid int64, kind, nonce string) {
+		t.Helper()
+		query := M{"id": "q", "from": M{"id": uid}, "data": "confirm_" + nonce,
+			"message": M{"chat": M{"id": record.chat, "type": kind}}}
+		if err := b.handle(M{"callback_query": query}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	b.botID = f.v.b.botID
+	confirm(28, "private", record.nonce)
+	if len(f.api.requests["answerCallbackQuery"]) != 1 || f.row(28).approved {
+		t.Fatal("confirmation before web proof")
+	}
 	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(M{"success": true, "hostname": "verify.example", "action": "group_join", "cdata": record.nonce})
 	}))
 	defer cf.Close()
-	handler, err := newTurnstileHandler(b.cfg, b.verification, b.submitCompletion)
+	handler, err := newTurnstileHandler(b.cfg, b.verification)
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler.(*verificationHTTP).siteverify = cf.URL
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- b.poll(ctx) }()
-	select {
-	case <-mock.polling:
-	case <-time.After(2 * time.Second):
-		t.Fatal("poll did not start")
-	}
 	_, answer := mathQuestion("bot-token", 28, record.nonce)
-	payload := M{"initData": testWebIdentity(28), "challenge": record.nonce, "answer": strconv.Itoa(answer), "token": "widget-token"}
+	payload := M{"signature": webSignature("bot-token", record.nonce), "challenge": record.nonce, "answer": strconv.Itoa(answer), "token": "widget-token"}
 	data, _ := json.Marshal(payload)
 	for range 2 {
 		r := httptest.NewRequest("POST", "/join", bytes.NewReader(data))
@@ -132,16 +117,23 @@ func TestPendingRequestSurvivesRestartAndCompletesDuringLongPoll(t *testing.T) {
 			t.Fatalf("verification failed: %d %s", w.Code, w.Body)
 		}
 	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("poll did not stop")
+	b, err = newBot(f.db, verificationTestConfig(), f.api)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(mock.requests["approveChatJoinRequest"]) != 1 || !f.row(28).approved {
+	t.Cleanup(b.ads.Close)
+	confirm(29, "private", record.nonce)
+	confirm(28, "group", record.nonce)
+	confirm(28, "private", strings.Repeat("a", 32))
+	f.api.channelStatus = "left"
+	confirm(28, "private", record.nonce)
+	if f.row(28).approved || len(f.api.requests["approveChatJoinRequest"]) != 0 {
+		t.Fatal("approved without a valid private confirmation and subscription")
+	}
+	f.api.channelStatus = "member"
+	confirm(28, "private", record.nonce)
+	confirm(28, "private", record.nonce)
+	if len(f.api.requests["approveChatJoinRequest"]) != 1 || !f.row(28).approved {
 		t.Fatal("duplicate or missing approval")
 	}
 }

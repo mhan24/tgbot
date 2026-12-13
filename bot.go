@@ -33,7 +33,6 @@ type Bot struct {
 	toolLast                                       map[int64]time.Time
 	failures                                       map[int64]int
 	maintenanceAt                                  map[string]time.Time
-	jobs                                           chan completionJob
 }
 
 var channelAddress = regexp.MustCompile(`^(?:https://(?:t|telegram)\.me/(?:([A-Za-z0-9_]{1,32})|(?:\+|joinchat/)([A-Za-z0-9_-]+))/?|@?([A-Za-z0-9_]{1,32}))$`)
@@ -72,7 +71,7 @@ func configuredBot(db *sql.DB, cfg map[string]string, api Telegram) (*Bot, error
 		channelURL: channelLink(cfg["TELEGRAM_CHANNEL"]), groupLabel: cfg["TELEGRAM_GROUP"],
 		turnstileURL: cfg["TURNSTILE_URL"], verifySeconds: seconds,
 		toolLast: make(map[int64]time.Time), failures: make(map[int64]int),
-		maintenanceAt: make(map[string]time.Time), jobs: make(chan completionJob, 64),
+		maintenanceAt: make(map[string]time.Time),
 	}
 	if b.groupLabel == "" {
 		b.groupLabel = cfg["GROUP_ID"]
@@ -283,7 +282,7 @@ func (b *Bot) status() string {
 }
 
 func (b *Bot) helpText() string {
-	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
+	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n3. 返回机器人私聊，在原卡片上点击「确认入群」。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
 	text += "<b>广告检查</b>\n机器人会检查成员简介中的指定推广链接。\n"
 	if b.ads.Enabled() {
 		text += "群消息会自动检查，判定为广告的消息会被删除并警告。累计 3 次警告将被移出本群。\n"
@@ -324,7 +323,21 @@ func (b *Bot) commandName(message M) (name string, addressedElsewhere bool) {
 
 func (b *Bot) handle(update M) error {
 	if query := obj(update["callback_query"]); query != nil {
-		if num(obj(obj(query["message"])["chat"])["id"]) == b.group {
+		chat := obj(obj(query["message"])["chat"])
+		if nonce, ok := strings.CutPrefix(str(query["data"]), "confirm_"); ok && chat["type"] == "private" {
+			uid := num(obj(query["from"])["id"])
+			status, text := 410, expiredChallenge
+			if uid > 0 && validChallenge.MatchString(nonce) {
+				status, text = b.verification.Complete(uid, nonce)
+			}
+			// The applicant ID comes from Telegram, never from the web or callback data.
+			// An expired notification must not replay a membership decision.
+			if _, err := b.call("answerCallbackQuery", M{"callback_query_id": str(query["id"]), "text": text, "show_alert": status != 200}); err != nil {
+				log.Printf("verification callback: %v", err)
+			}
+			return nil
+		}
+		if num(chat["id"]) == b.group {
 			return b.ads.observeProfile(query)
 		}
 		return nil
@@ -434,7 +447,7 @@ func (b *Bot) message(msg M, private bool) error {
 				return err
 			}
 		}
-		return b.commandReply(msg, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，再点私聊验证卡上的按钮完成人机验证。发送 /help 查看完整说明。")
+		return b.commandReply(msg, "👋 你好，这是为群 "+html.EscapeString(b.groupLabel)+" 提供服务的机器人。\n提交入群申请后，请关注关联频道，完成网页验证后回到私聊点「确认入群」。发送 /help 查看完整说明。")
 	}
 	if !private {
 		pending, err := b.verification.Pending(uid)
