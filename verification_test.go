@@ -32,8 +32,6 @@ func (v *verificationTelegram) Call(method string, p M) (any, error) {
 		return nil, err
 	}
 	switch method {
-	case "getUserProfilePhotos":
-		return M{"total_count": 1, "photos": []any{[]any{M{"file_id": "avatar"}}}}, nil
 	case "getChatMember":
 		if num(p["chat_id"]) == -1002 {
 			time.Sleep(v.channelDelay)
@@ -64,7 +62,6 @@ func (v *verificationTelegram) Call(method string, p M) (any, error) {
 		return true, nil
 	}
 }
-func (v *verificationTelegram) Download(string) ([]byte, error) { return nil, nil }
 
 type verifyFixture struct {
 	t   *testing.T

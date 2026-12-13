@@ -93,9 +93,9 @@ func TestUpstreamRedirectBoundaries(t *testing.T) {
 		t.Fatal("accepted off-origin redirect")
 	}
 	api := NewTelegram("fixture")
-	api.fileBase = srv.URL + "/"
-	if _, err := api.Download("external"); err == nil {
-		t.Fatal("accepted external download redirect")
+	api.base = srv.URL + "/"
+	if _, err := api.Call("external", nil); err == nil {
+		t.Fatal("accepted off-origin Telegram API redirect")
 	}
 }
 
@@ -124,15 +124,15 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		case "/secret/revoked":
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"ok":false}`)
-		case "/secret/download":
-			fmt.Fprint(w, "image")
+		case "/secret/answerCallbackQuery":
+			fmt.Fprint(w, `{"ok":true,"result":{}}`)
 		default:
 			w.WriteHeader(403)
 			fmt.Fprint(w, "denied")
 		}
 	}))
 	defer srv.Close()
-	api := &TelegramAPI{base: srv.URL + "/secret/", fileBase: srv.URL + "/secret/", client: srv.Client()}
+	api := &TelegramAPI{base: srv.URL + "/secret/", client: srv.Client()}
 	data, err := api.Call("getMe", nil)
 	if err != nil || num(obj(data)["id"]) != 12345678901234567 {
 		t.Fatal(data, err)
@@ -142,16 +142,12 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 		code      int
 		wait      int
 		permanent bool
-	}{{"busy", 429, 30, false}, {"proxybusy", 429, 120, false}, {"broken", 503, 5, false}, {"null", 503, 5, false}, {"getUpdates", 503, 5, false}, {"getChatMember", 503, 5, false}, {"deleteMessage", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
+	}{{"busy", 429, 30, false}, {"proxybusy", 429, 120, false}, {"broken", 503, 5, false}, {"null", 503, 5, false}, {"getUpdates", 503, 5, false}, {"getChatMember", 503, 5, false}, {"deleteMessage", 503, 5, false}, {"answerCallbackQuery", 503, 5, false}, {"bad", 403, 5, true}, {"revoked", 401, 5, false}} {
 		_, err := api.Call(tc.method, nil)
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != tc.code || apiErr.RetryAfter != tc.wait || apiErr.Permanent() != tc.permanent || strings.Contains(err.Error(), "/secret/") {
 			t.Errorf("%s: %v", tc.method, err)
 		}
-	}
-	got, err := api.Download("download")
-	if err != nil || string(got) != "image" {
-		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -163,25 +159,21 @@ func TestTelegramRepliesAndCancellation(t *testing.T) {
 
 func TestTelegramConfirmsEditedMessage(t *testing.T) {
 	for _, tc := range []struct {
-		reply      string
-		inline, ok bool
+		reply string
+		ok    bool
 	}{
-		{`{"message_id":12,"chat":{"id":-42}}`, false, true},
-		{`{"message_id":13,"chat":{"id":-42}}`, false, false},
-		{`{"message_id":12,"chat":{"id":-43}}`, false, false},
-		{`{}`, false, false}, {`true`, false, false},
-		{`true`, true, true}, {`{}`, true, false},
+		{`{"message_id":12,"chat":{"id":-42}}`, true},
+		{`{"message_id":13,"chat":{"id":-42}}`, false},
+		{`{"message_id":12,"chat":{"id":-43}}`, false},
+		{`{}`, false}, {`true`, false},
 	} {
-		t.Run(fmt.Sprintf("%t/%s", tc.inline, tc.reply), func(t *testing.T) {
+		t.Run(tc.reply, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprintf(w, `{"ok":true,"result":%s}`, tc.reply)
 			}))
 			defer s.Close()
 			api := &TelegramAPI{base: s.URL + "/", client: s.Client()}
 			args := M{"chat_id": int64(-42), "message_id": int64(12)}
-			if tc.inline {
-				args = M{"inline_message_id": "inline-fixture"}
-			}
 			_, err := api.Call("editMessageText", args)
 			if (err == nil) != tc.ok {
 				t.Fatalf("confirmation error=%v", err)
@@ -478,9 +470,6 @@ type menuTestTelegram struct {
 	writes int
 }
 
-func (a *menuTestTelegram) Download(string) ([]byte, error) {
-	return nil, errors.New("unexpected download")
-}
 func (a *menuTestTelegram) Call(method string, p M) (any, error) {
 	switch method {
 	case "getChatAdministrators":
