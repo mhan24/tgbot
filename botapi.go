@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -16,21 +15,17 @@ import (
 
 type Telegram interface {
 	Call(method string, data M) (any, error)
-	Download(filePath string) ([]byte, error)
 }
 
-const maxDownloadBytes = 5 * 1024 * 1024
-
 type TelegramAPI struct {
-	base, fileBase string
-	client         *http.Client
+	base   string
+	client *http.Client
 }
 
 func NewTelegram(token string) *TelegramAPI {
 	return &TelegramAPI{
-		base:     "https://api.telegram.org/bot" + token + "/",
-		fileBase: "https://api.telegram.org/file/bot" + token + "/",
-		client:   &http.Client{Timeout: 45 * time.Second, CheckRedirect: sameOriginRedirect},
+		base:   "https://api.telegram.org/bot" + token + "/",
+		client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: sameOriginRedirect},
 	}
 }
 
@@ -43,10 +38,6 @@ type APIError struct {
 
 func (e *APIError) Permanent() bool { return e.Code == 400 || e.Code == 403 }
 func (e *APIError) Error() string   { return fmt.Sprintf("%s: %d %s", e.Method, e.Code, e.Description) }
-
-func (e *APIError) chatUnavailable() bool {
-	return e.Code == 403 || e.Code == 400 && strings.EqualFold(e.Description, "Bad Request: chat not found")
-}
 
 func telegramErrorIs(err error, code int, reasons ...string) bool {
 	var api *APIError
@@ -135,12 +126,6 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 			return nil, &APIError{method, 503, "Invalid update list", 5}
 		}
 	case "getChat", "sendMessage", "editMessageText":
-		if method == "editMessageText" && str(data["inline_message_id"]) != "" {
-			if !flag(result) {
-				return nil, &APIError{method, 503, "Invalid inline edit confirmation", 5}
-			}
-			break
-		}
 		chat := obj(result)
 		if method != "getChat" {
 			// A scheduled send can return zero. An edit must confirm the original message.
@@ -177,7 +162,7 @@ func (a *TelegramAPI) CallContext(ctx context.Context, method string, data M) (a
 		default:
 			return nil, &APIError{method, 503, "Unknown membership status", 5}
 		}
-	case "deleteMessage", "restrictChatMember", "banChatMember", "unbanChatMember", "approveChatJoinRequest", "declineChatJoinRequest", "pinChatMessage":
+	case "deleteMessage", "restrictChatMember", "banChatMember", "unbanChatMember", "approveChatJoinRequest", "declineChatJoinRequest", "answerCallbackQuery":
 		if !flag(result) {
 			return nil, &APIError{method, 503, "Invalid action confirmation", 5}
 		}
@@ -217,32 +202,4 @@ func telegramChatMatches(method string, ref any, chat M) bool {
 		return true
 	}
 	return slices.ContainsFunc(list(chat["active_usernames"]), func(v any) bool { return strings.EqualFold(handle, str(v)) })
-}
-
-func (a *TelegramAPI) Download(filePath string) ([]byte, error) {
-	return a.DownloadContext(context.Background(), filePath)
-}
-
-func (a *TelegramAPI) DownloadContext(ctx context.Context, filePath string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.fileBase+filePath, nil)
-	if err != nil {
-		return nil, &APIError{"download", 503, "Invalid Telegram URL", 5}
-	}
-	res, err := a.client.Do(req)
-	if err != nil {
-		return nil, &APIError{"download", 503, "Network failure", 5}
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, &APIError{"download", res.StatusCode, "File download failed", 5}
-	}
-	// Attachments are limited to 5 MiB even when Telegram did not report a size.
-	b, err := io.ReadAll(io.LimitReader(res.Body, maxDownloadBytes+1))
-	if err != nil {
-		return nil, &APIError{"download", 503, "File download failed", 5}
-	}
-	if len(b) > maxDownloadBytes {
-		return nil, &APIError{"download", 413, "File exceeds image size limit", 5}
-	}
-	return b, nil
 }

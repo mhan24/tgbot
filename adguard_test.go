@@ -40,8 +40,6 @@ func (a *adTestTelegram) Call(method string, p M) (any, error) {
 	return M{}, nil
 }
 
-func (*adTestTelegram) Download(string) ([]byte, error) { return nil, nil }
-
 func TestAdDrainIsolatesTelegramFailures(t *testing.T) {
 	f := makeVerificationFixture(t)
 	f.v.b.cfg["TYPESAFE_API_KEY"] = "test"
