@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +29,7 @@ const cfSiteverify = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 const maxVerificationBody = 16384
 
 var (
-	validChallenge   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	validChallenge   = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	validMathAnswer  = regexp.MustCompile(`^[0-9]{1,3}$`)
 	testTurnstileKey = regexp.MustCompile(`^[123]x0+(AA|BB|AB|FF)$`)
 )
@@ -66,57 +65,9 @@ func verificationHMAC(key []byte, value string) []byte {
 	return mac.Sum(nil)
 }
 
-func telegramWebUser(initData, token string, now time.Time) (int64, bool) {
-	pairs := strings.Split(initData, "&")
-	if len(pairs) > 64 {
-		return 0, false
-	}
-	fields := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
-		rawKey, rawValue, ok := strings.Cut(pair, "=")
-		key, err1 := url.QueryUnescape(rawKey)
-		value, err2 := url.QueryUnescape(rawValue)
-		if !ok || err1 != nil || err2 != nil || key == "" || strings.ContainsAny(key, "=\r\n") || strings.ContainsAny(value, "\r\n") {
-			return 0, false
-		}
-		if _, duplicate := fields[key]; duplicate {
-			return 0, false
-		}
-		fields[key] = value
-	}
-	rawHash := fields["hash"]
-	if len(rawHash) != 64 || strings.ToLower(rawHash) != rawHash {
-		return 0, false
-	}
-	sig, err := hex.DecodeString(rawHash)
-	if err != nil {
-		return 0, false
-	}
-	delete(fields, "hash")
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	lines := make([]string, len(keys))
-	for i, key := range keys {
-		lines[i] = key + "=" + fields[key]
-	}
-	signingKey := verificationHMAC([]byte("WebAppData"), token)
-	if !hmac.Equal(sig, verificationHMAC(signingKey, strings.Join(lines, "\n"))) {
-		return 0, false
-	}
-	stamp, err := strconv.ParseInt(fields["auth_date"], 10, 64)
-	if err != nil || stamp < now.Unix()-300 || stamp > now.Unix()+30 {
-		return 0, false
-	}
-	var user struct {
-		ID int64 `json:"id"`
-	}
-	if err = json.Unmarshal([]byte(fields["user"]), &user); err != nil || user.ID <= 0 {
-		return 0, false
-	}
-	return user.ID, true
+// Group deep links expose the nonce. Only the private card includes this signature.
+func webSignature(token, nonce string) string {
+	return hex.EncodeToString(verificationHMAC([]byte(token), "join-web-v1:"+nonce))
 }
 
 func mathQuestion(token string, uid int64, nonce string) (string, int) {
@@ -135,11 +86,10 @@ type verificationHTTP struct {
 	path, host, page, token, secret, siteverify string
 	client                                      *http.Client
 	verification                                *Verification
-	complete                                    func(int64, string) (int, string)
 	slots                                       chan struct{}
 }
 
-func newTurnstileHandler(cfg map[string]string, verification *Verification, complete func(int64, string) (int, string)) (http.Handler, error) {
+func newTurnstileHandler(cfg map[string]string, verification *Verification) (http.Handler, error) {
 	if err := validateTurnstile(cfg); err != nil {
 		return nil, err
 	}
@@ -148,15 +98,21 @@ func newTurnstileHandler(cfg map[string]string, verification *Verification, comp
 	if path == "" {
 		path = "/"
 	}
+	page := strings.ReplaceAll(verificationPage, "__SITE_KEY__", html.EscapeString(cfg["TURNSTILE_SITE_KEY"]))
+	if verification != nil {
+		page = strings.ReplaceAll(page, "__BOT_NAME__", html.EscapeString(verification.b.username))
+	}
 	return &verificationHTTP{path: path, host: strings.ToLower(target.Hostname()),
-		page:  strings.ReplaceAll(verificationPage, "__SITE_KEY__", html.EscapeString(cfg["TURNSTILE_SITE_KEY"])),
+		page:  page,
 		token: cfg["TELEGRAM_BOT_TOKEN"], secret: cfg["TURNSTILE_SECRET_KEY"], siteverify: cfSiteverify,
-		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: sameOriginRedirect}, verification: verification, complete: complete, slots: make(chan struct{}, 24)}, nil
+		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: sameOriginRedirect}, verification: verification, slots: make(chan struct{}, 24)}, nil
 }
 
 func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "strict-origin")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.EscapedPath() != h.path {
 		http.NotFound(w, r)
@@ -218,18 +174,20 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 	if !validChallenge.MatchString(challenge) {
 		return 400, "message", "验证链接有误，请从机器人私聊重新打开。"
 	}
-	initData, _ := payload["initData"].(string)
-	uid, ok := telegramWebUser(initData, h.token, time.Now())
-	if !ok {
-		return 401, "message", "Telegram 身份验证已失效，请从机器人私聊重新打开。"
+	signature, _ := payload["signature"].(string)
+	if !hmac.Equal([]byte(signature), []byte(webSignature(h.token, challenge))) {
+		return 401, "message", "验证链接无效，请使用机器人私聊中的完整链接。"
 	}
-	row, err := h.verification.row(uid)
+	uid, solved, err := h.verification.webStatus(challenge)
 	if err != nil {
-		log.Printf("verification lookup uid=%d: %v", uid, err)
+		log.Printf("verification lookup: %v", err)
 		return 503, "message", "暂时无法读取验证状态，请稍后重试。"
 	}
-	if status, msg := row.challengeStatus(challenge); status != 0 {
-		return status, "message", msg
+	if uid == 0 {
+		return 410, "message", expiredChallenge
+	}
+	if solved {
+		return 200, "message", webSolvedText
 	}
 	question, expected := mathQuestion(h.token, uid, challenge)
 	if payload["operation"] == "question" {
@@ -281,6 +239,13 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 	if value != expected {
 		return 422, "message", "答案不正确，请再算一次。"
 	}
-	status, msg := h.complete(uid, challenge)
-	return status, "message", msg
+	saved, err := h.verification.saveWebProof(uid, challenge)
+	if err != nil {
+		log.Printf("verification web proof: %v", err)
+		return 503, "message", "暂时无法保存验证结果，请重试。"
+	}
+	if !saved {
+		return 410, "message", expiredChallenge
+	}
+	return 200, "message", webSolvedText
 }

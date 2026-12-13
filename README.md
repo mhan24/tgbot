@@ -31,14 +31,16 @@
 验证流程：
 
 1. 关注主群关联频道
-2. 从私聊卡片打开验证页
-3. 答对一道加减法题
-4. 完成 Cloudflare Turnstile
-5. 机器人批准入群申请，或解除验证禁言
+2. 点击私聊卡片的「网页验证」，可在系统浏览器打开，无需登录或授权 Telegram
+3. 答对加减法题并完成 Cloudflare Turnstile
+4. 返回机器人私聊，点击原卡片上的「确认入群」
+5. 机器人核对申请账号、网页验证结果和频道关注状态，批准入群申请或恢复原有发言权限
 
-此前已有的发言限制会按原权限和期限恢复。收到有效验证卡后开始倒计时，默认 240 秒，可用 `VERIFY_SECONDS` 调整为 30 至 300 秒。答错可以重试，超时可以重新申请。提交后若连接中断，可在页面上点「重新查询」。
+收到有效验证卡后开始倒计时，默认 240 秒，可用 `VERIFY_SECONDS` 调整为 30 至 300 秒。网页和私聊确认共用这一时限。答错可以重试，超时可以重新申请。提交后若连接中断，可点「重新查询」。人机验证未显示时可切换网络后点「重试」，已填写的答案会保留。用户设备需要能访问 `challenges.cloudflare.com`。
 
-验证页由容器内的 HTTP 服务提供，默认监听 `:8787`，部署时通过反向代理接入 HTTPS。
+私聊专属链接包含随机挑战值和签名，请勿转发。参数放在 URL 的 `#` 后，浏览器只在向本站提交请求时发送。网页验证结果保存在 SQLite 中，重启后仍可确认。只有原申请账号能在私聊中完成确认。链接在确认、超时或申请被替换后失效。
+
+验证页由容器内的 HTTP 服务提供，默认监听 `:8787`，通过反向代理接入 HTTPS。请将 `TURNSTILE_URL` 配置为完整的公开地址，并在 Turnstile 允许该主机名或其父域名。
 
 ## 广告治理
 
@@ -140,10 +142,10 @@ docker compose run --rm bot --configure
 
 数据目录包含机器人 token 和 API 密钥，只应允许容器用户和主机管理员访问。
 
-验证页默认发布到宿主机 `127.0.0.1:8787`。例如验证页地址是 `https://shop.example.com/tg-verify`，可在该域名的 Caddy 配置中加入：
+验证页默认发布到宿主机 `127.0.0.1:8787`。例如验证页地址是 `https://verify.9527.tr/`，可使用以下 Caddy 配置：
 
 ```caddyfile
-handle /tg-verify {
+verify.9527.tr {
     reverse_proxy 127.0.0.1:8787
 }
 ```
@@ -188,6 +190,15 @@ docker buildx build --target test --output=type=cacheonly .
 
 ```sh
 go test -race ./...
+```
+
+验证页另有浏览器测试，用本机 Chromium 模拟外部脚本超时、重试和提交。安装 Node.js 后可在临时目录准备测试依赖，运行时无需机器人密钥。
+
+```sh
+deps=$(mktemp -d)
+npm install --prefix "$deps" playwright-core@1.65.1
+"$deps/node_modules/.bin/playwright-core" install chromium
+NODE_PATH="$deps/node_modules" node --test tests/verify_page.test.cjs
 ```
 
 前台调试时，为开发用机器人准备独立的数据目录，完成首次配置后运行 `docker compose up bot`。

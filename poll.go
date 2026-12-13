@@ -11,44 +11,11 @@ import (
 	"time"
 )
 
-type completionJob struct {
-	uid      int64
-	nonce    string
-	deadline time.Time
-	reply    chan completionResult
-}
-type completionResult struct {
-	status  int
-	message string
-}
 type pollResult struct {
 	updates any
 	err     error
 }
 
-func (b *Bot) submitCompletion(uid int64, nonce string) (int, string) {
-	const busy = "机器人暂时繁忙，请稍后重试。"
-	job := completionJob{uid: uid, nonce: nonce, deadline: time.Now().Add(45 * time.Second), reply: make(chan completionResult, 1)}
-	select {
-	case b.jobs <- job:
-	default:
-		return 503, busy
-	}
-	timer := time.NewTimer(time.Until(job.deadline))
-	defer timer.Stop()
-	select {
-	case r := <-job.reply:
-		return r.status, r.message
-	case <-timer.C:
-		return 503, busy
-	}
-}
-func (b *Bot) finish(job completionJob) {
-	if time.Now().Before(job.deadline) {
-		status, msg := b.verification.Complete(job.uid, job.nonce)
-		job.reply <- completionResult{status, msg}
-	}
-}
 func (b *Bot) maintenance() {
 	now := time.Now()
 	for _, task := range []struct {
@@ -154,8 +121,8 @@ func (b *Bot) pollCursor(now int64) (offset, updated int64, err error) {
 	return 0, 0, tx.Commit()
 }
 
-// A single outstanding getUpdates call leaves the event loop free to process web
-// completions and retries. Telegram sees the next offset only after SQLite commits.
+// A single outstanding getUpdates call leaves the event loop free to process
+// retries. Telegram sees the next offset only after SQLite commits.
 func (b *Bot) poll(ctx context.Context) error {
 	started, err := b.bindPollingIdentity()
 	if err != nil {
@@ -177,8 +144,6 @@ func (b *Bot) poll(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case job := <-b.jobs:
-			b.finish(job)
 		case <-tick.C:
 			b.maintenance()
 		case <-next.C:
@@ -213,11 +178,6 @@ func (b *Bot) poll(ctx context.Context) error {
 					updated = time.Now().Unix()
 					// One batch can contain 100 updates with slow API calls.
 					select {
-					case job := <-b.jobs:
-						b.finish(job)
-					default:
-					}
-					select {
 					case <-tick.C:
 						b.maintenance()
 					default:
@@ -246,7 +206,7 @@ func (b *Bot) run(ctx context.Context) error {
 		return err
 	}
 	defer b.ads.Close()
-	handler, err := newTurnstileHandler(b.cfg, b.verification, b.submitCompletion)
+	handler, err := newTurnstileHandler(b.cfg, b.verification)
 	if err != nil {
 		return err
 	}

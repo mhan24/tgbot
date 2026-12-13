@@ -124,6 +124,9 @@ func (f *verifyFixture) tick() {
 }
 func (f *verifyFixture) complete(r *verificationRow, want int) {
 	f.t.Helper()
+	if _, err := f.v.saveWebProof(r.uid, r.nonce); err != nil {
+		f.t.Fatal(err)
+	}
 	status, msg := f.v.Complete(r.uid, r.nonce)
 	if status != want {
 		f.t.Fatalf("got %d; want %d: %s", status, want, msg)
@@ -138,7 +141,9 @@ func TestAdmissionRequestLifetime(t *testing.T) {
 	}
 	card := f.api.requests["sendMessage"][0]
 	buttons := obj(card["reply_markup"])["inline_keyboard"].([][]M)
-	if len(buttons) != 2 || buttons[0][0]["url"] != "https://t.me/channel" || str(obj(buttons[1][0]["web_app"])["url"]) != "https://verify.example/join?challenge="+r.nonce {
+	if len(buttons) != 3 || buttons[0][0]["url"] != "https://t.me/channel" || buttons[1][0]["web_app"] != nil ||
+		buttons[1][0]["url"] != "https://verify.example/join#challenge="+r.nonce+"&signature="+webSignature("bot-token", r.nonce) ||
+		buttons[2][0]["callback_data"] != "confirm_"+r.nonce {
 		t.Fatal("invalid private verification card")
 	}
 	f.admit(2, "request", "")
@@ -1379,6 +1384,22 @@ func TestMemberLeavingDuringPermissionRestore(t *testing.T) {
 		delete(f.api.errors, "restrictChatMember")
 		if next := f.admit(2, "member", ""); next == nil || next.state != "challenge" {
 			t.Fatal("returning member bypassed the subscription check")
+		}
+	}
+}
+
+func TestWebProofInvalidatedWhileSiteverifyIsInFlight(t *testing.T) {
+	for _, invalidate := range []string{
+		"UPDATE verification SET sent=0",
+		"UPDATE verification SET expires=0",
+		"UPDATE verification SET nonce='new-application'",
+		"INSERT INTO verification_referral_bans(uid,chat,kind,updated) VALUES(2,2,'request',0)",
+	} {
+		f := makeVerificationFixture(t)
+		r := f.admit(2, "request", "")
+		f.exec(invalidate)
+		if saved, err := f.v.saveWebProof(2, r.nonce); err != nil || saved {
+			t.Fatalf("recorded a stale web proof after %s: %v", invalidate, err)
 		}
 	}
 }
