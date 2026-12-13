@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func verificationTestConfig() map[string]string {
@@ -77,7 +79,7 @@ func TestVerificationEndpoint(t *testing.T) {
 	}
 	prompt := post(200)
 	want, answer := mathQuestion("bot-token", 56, nonce)
-	if prompt["question"] != want || len(prompt) != 1 {
+	if prompt["question"] != want || prompt["fallbackTicket"] == "" || prompt["fallbackDelayMs"] != "10000" {
 		t.Fatal("unexpected math prompt")
 	}
 	sig := payload["signature"]
@@ -180,4 +182,76 @@ func TestTurnstileProductionSettings(t *testing.T) {
 	if bytes.Contains(out.Body.Bytes(), []byte(cfg["TURNSTILE_SITE_KEY"])) {
 		t.Fatal("site key HTML escaping")
 	}
+}
+
+func TestPhraseFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := makeVerificationFixture(t)
+		r := f.admit(56, "request", "")
+		h, err := newTurnstileHandler(verificationTestConfig(), f.v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// No token or network access is needed for text verification.
+		h.(*verificationHTTP).siteverify = "invalid:"
+		_, answer := mathQuestion("bot-token", r.uid, r.nonce)
+		payload := M{"challenge": r.nonce, "signature": webSignature("bot-token", r.nonce), "operation": "question"}
+		post := func(want int) map[string]string {
+			t.Helper()
+			data, _ := json.Marshal(payload)
+			req := httptest.NewRequest("POST", "/join", bytes.NewReader(data))
+			req.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, req)
+			var reply map[string]string
+			if err := json.Unmarshal(out.Body.Bytes(), &reply); err != nil || out.Code != want {
+				t.Fatalf("got %d, want %d: %s", out.Code, want, out.Body)
+			}
+			return reply
+		}
+		ticket := post(200)["fallbackTicket"]
+		payload["operation"], payload["answer"], payload["phrase"] = "phrase", strconv.Itoa(answer), "我不是机器人"
+		post(400)
+		payload["fallbackTicket"] = ticket
+		time.Sleep(fallbackDelay - time.Millisecond)
+		post(400)
+		time.Sleep(time.Millisecond)
+		payload["fallbackTicket"] = ticket + "x"
+		post(400)
+		payload["fallbackTicket"] = fallbackTicket("bot-token", strings.Repeat("f", 32), "1")
+		post(400)
+		payload["fallbackTicket"] = ticket
+		payload["token"] = "invalid"
+		post(400)
+		delete(payload, "token")
+		payload["signature"] = "invalid"
+		post(401)
+		payload["signature"] = webSignature("bot-token", r.nonce)
+		for _, invalid := range []any{nil, false, "", "我是机器人", "我不是机器人！"} {
+			payload["phrase"] = invalid
+			post(400)
+		}
+		payload["phrase"] = " 我不是机器人 "
+		payload["answer"] = strconv.Itoa(answer + 1)
+		post(422)
+		if status, _ := f.v.Complete(r.uid, r.nonce); status != 403 {
+			t.Fatal("invalid fallback proof accepted")
+		}
+		payload["answer"] = strconv.Itoa(answer)
+		if post(200)["message"] != webSolvedText || f.row(r.uid).state != "challenge" {
+			t.Fatal("web stage must still require private confirmation")
+		}
+		if status, _ := f.v.Complete(r.uid+1, r.nonce); status != 410 {
+			t.Fatal("another user confirmed")
+		}
+		f.api.channelStatus = "left"
+		if status, _ := f.v.Complete(r.uid, r.nonce); status != 403 {
+			t.Fatal("missing subscription accepted")
+		}
+		f.api.channelStatus = "member"
+		if status, _ := f.v.Complete(r.uid, r.nonce); status != 200 || !f.row(r.uid).approved {
+			t.Fatal("valid confirmation failed")
+		}
+		post(410)
+	})
 }

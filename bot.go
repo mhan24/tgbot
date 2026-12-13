@@ -282,7 +282,7 @@ func (b *Bot) status() string {
 }
 
 func (b *Bot) helpText() string {
-	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成 Cloudflare 人机验证。\n3. 返回机器人私聊，在原卡片上点击「确认入群」。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
+	text := fmt.Sprintf("🤖 <b>机器人说明</b>\n\n<b>入群验证</b>\n1. 关注本群关联频道 %s\n2. 在机器人私聊中打开验证页，答对计算题并完成人机验证。如果 Cloudflare 无法通过，10 秒后可改用文字验证。\n3. 返回机器人私聊，在原卡片上点击「确认入群」。\n请在 %s内完成。超时后可重新申请入群。\n管理员与群主直接放行。\n\n<b>命令</b>\n/start — 私聊开始使用\n/help — 查看本说明\n/rate — 汇率换算：/rate 100 USD CNY\n/bin — 卡 BIN 查询：/bin 45717360\n\n", html.EscapeString(b.channelURL), b.verification.LimitText())
 	text += "<b>广告检查</b>\n机器人会检查成员简介中的指定推广链接。\n"
 	if b.ads.Enabled() {
 		text += "群消息会自动检查，判定为广告的消息会被删除并警告。累计 3 次警告将被移出本群。\n"

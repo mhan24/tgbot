@@ -47,7 +47,12 @@ button, #back { min-height: 46px; font: inherit; font-weight: 600; cursor: point
 .primary:disabled { color: var(--sub); background: var(--wash); cursor: default; }
 .secondary { padding: 8px 18px; border: 1px solid var(--line); color: inherit; background: transparent; }
 :focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
-#widget { min-height: 65px; margin-bottom: 18px; }
+#widget { min-height: 65px; }
+#phrase { width: 100%; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; }
+#switch { padding: 0; background: transparent; border: 0; color: var(--blue); font-size: 14px; }
+#switch:disabled { color: var(--sub); font-weight: 400; cursor: default; }
+#form { margin-bottom: 14px; }
 #message { margin: 0 0 14px; font-size: 15px; color: var(--sub); }
 #message:empty { display: none; }
 #message[data-error="true"] { color: var(--error); }
@@ -68,6 +73,12 @@ button, #back { min-height: 46px; font: inherit; font-weight: 600; cursor: point
 </div></fieldset>
 <p class="section-title">人机验证</p>
 <div id="widget" data-sitekey="__SITE_KEY__"></div>
+<div id="fallback" hidden>
+  <label for="phrase">请输入「<strong id="expected">我不是机器人</strong>」</label>
+  <input id="phrase" type="text" autocomplete="off" enterkeyhint="done" maxlength="32"
+    required disabled placeholder="输入上方文字，不含引号">
+</div>
+<button id="switch" type="button" disabled>无法通过？10 秒后可改用文字验证</button>
 </form>
 <p id="message" role="status" aria-atomic="true">正在打开验证页…</p>
 <button id="again" class="secondary" type="button" hidden>重试</button>
@@ -82,19 +93,28 @@ document.addEventListener('DOMContentLoaded', () => {
   const el = id => document.getElementById(id);
   const form = el('form'), answer = el('answer'), submit = el('submit'), widget = el('widget');
   const message = el('message'), again = el('again');
+  const fallback = el('fallback'), phrase = el('phrase'), switchMode = el('switch');
   let widgetId, attempt = 0, token = '', busy = false;
+  let fallbackTimer, ticket = '', cfRejected = false;
   if (matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark';
   function status(text, error = false) {
     message.textContent = text;
     message.dataset.error = String(error);
   }
-  function update() { submit.disabled = busy || !token; }
+  const waitText = switchMode.textContent;
+  function update() {
+    submit.disabled = busy || (fallback.hidden ? !token : !phrase.value.trim());
+    switchMode.hidden = !!token && !cfRejected;
+    switchMode.disabled = busy || !ticket;
+    phrase.readOnly = busy;
+  }
   function removeWidget() {
     if (widgetId === undefined) return;
     window.turnstile.remove(widgetId);
     widgetId = undefined;
   }
   function finish(title, text) {
+    clearTimeout(fallbackTimer);
     form.hidden = submit.hidden = again.hidden = true;
     removeWidget();
     el('title').textContent = title;
@@ -107,6 +127,23 @@ document.addEventListener('DOMContentLoaded', () => {
     if (form.hidden) start();
     else loadWidget();
   });
+  switchMode.addEventListener('click', () => {
+    if (busy || !ticket) return;
+    // Ignore late script loads and callbacks from the previous widget.
+    ++attempt;
+    token = '';
+    removeWidget();
+    fallback.hidden = !fallback.hidden;
+    widget.hidden = !fallback.hidden;
+    phrase.disabled = fallback.hidden;
+    switchMode.textContent = fallback.hidden ? '无法通过？改用文字验证' : '改用 Cloudflare 验证';
+    again.hidden = true;
+    status('');
+    update();
+    if (fallback.hidden) loadWidget();
+    else phrase.focus();
+  });
+  phrase.addEventListener('input', update);
   answer.addEventListener('input', () => {
     answer.removeAttribute('aria-invalid');
     answer.setAttribute('aria-describedby', 'question');
@@ -175,14 +212,24 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (busy || !token || !answer.reportValidity()) return;
+    if (busy || !answer.reportValidity()) return;
+    const usePhrase = !fallback.hidden;
+    if (usePhrase) {
+      if (!ticket || phrase.value.trim() !== el('expected').textContent) {
+        status('请准确输入「我不是机器人」，不含引号。', true);
+        phrase.focus(); phrase.select(); return;
+      }
+    } else if (!token) return;
+    const proof = usePhrase ? {operation: 'phrase', phrase: phrase.value.trim(), fallbackTicket: ticket} : {token};
     busy = true; update(); answer.readOnly = true;
     status('正在核对验证结果…');
     try {
-      const {response, data} = await post({answer: answer.value.trim(), token}, 15000);
+      const {response, data} = await post({answer: answer.value.trim(), ...proof}, 15000);
       if (!data.message) throw new Error();
       if (response.ok) { finish('网页验证已完成', data.message); return; }
       if (response.status === 410 || response.status === 401) { finish('验证已失效', data.message); return; }
+      // A new widget token cannot fix an outage at the server's Siteverify endpoint.
+      if (!usePhrase && response.status !== 422) cfRejected = true;
       status(data.message, true);
       if (response.status === 422) {
         answer.readOnly = false;
@@ -191,6 +238,7 @@ document.addEventListener('DOMContentLoaded', () => {
         answer.focus(); answer.select();
       }
     } catch {
+      if (!usePhrase) cfRejected = true;
       form.hidden = submit.hidden = true;
       removeWidget();
       status('暂时无法取得验证结果。请重新查询，查看是否已通过。', true);
@@ -198,10 +246,16 @@ document.addEventListener('DOMContentLoaded', () => {
       again.hidden = false;
     } finally {
       busy = false; token = ''; answer.readOnly = false; update();
-      if (!form.hidden) window.turnstile.reset(widgetId);
+      if (!form.hidden && !usePhrase) window.turnstile.reset(widgetId);
     }
   });
   async function start() {
+    clearTimeout(fallbackTimer);
+    ticket = '';
+    widget.hidden = false;
+    fallback.hidden = phrase.disabled = true;
+    switchMode.textContent = waitText;
+    update();
     again.hidden = true;
     again.textContent = '重试';
     status('正在获取计算题…');
@@ -216,6 +270,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!data.question) throw new Error();
       el('question').textContent = data.question;
       form.hidden = submit.hidden = false;
+      fallbackTimer = setTimeout(() => {
+        ticket = data.fallbackTicket;
+        switchMode.textContent = '无法通过？改用文字验证';
+        update();
+      }, Number(data.fallbackDelayMs));
       loadWidget();
     } catch {
       status('计算题加载失败，请重试。', true); again.hidden = false;

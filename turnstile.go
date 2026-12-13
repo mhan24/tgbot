@@ -27,6 +27,8 @@ var verificationPage string
 
 const cfSiteverify = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 const maxVerificationBody = 16384
+const fallbackDelay = 10 * time.Second
+const fallbackPhrase = "我不是机器人"
 
 var (
 	validChallenge   = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -68,6 +70,20 @@ func verificationHMAC(key []byte, value string) []byte {
 // Group deep links expose the nonce. Only the private card includes this signature.
 func webSignature(token, nonce string) string {
 	return hex.EncodeToString(verificationHMAC([]byte(token), "join-web-v1:"+nonce))
+}
+
+// The browser cannot prove a widget outage. Bind the fallback to the question
+// and a server-issued start time rather than trusting a client error flag.
+func fallbackTicket(token, challenge, readyAt string) string {
+	mac := verificationHMAC([]byte(token), "join-phrase-v1:"+challenge+":"+readyAt)
+	return readyAt + "." + hex.EncodeToString(mac)
+}
+
+func fallbackReady(token, challenge, ticket string) bool {
+	readyAt, _, ok := strings.Cut(ticket, ".")
+	stamp, err := strconv.ParseInt(readyAt, 10, 64)
+	return ok && err == nil && stamp <= time.Now().UnixMilli() &&
+		hmac.Equal([]byte(ticket), []byte(fallbackTicket(token, challenge, readyAt)))
 }
 
 func mathQuestion(token string, uid int64, nonce string) (string, int) {
@@ -166,7 +182,13 @@ func (h *verificationHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status, key, message := h.verify(r, payload)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{key: message})
+	reply := map[string]string{key: message}
+	if key == "question" {
+		readyAt := strconv.FormatInt(time.Now().Add(fallbackDelay).UnixMilli(), 10)
+		reply["fallbackTicket"] = fallbackTicket(h.token, str(payload["challenge"]), readyAt)
+		reply["fallbackDelayMs"] = strconv.FormatInt(fallbackDelay.Milliseconds(), 10)
+	}
+	json.NewEncoder(w).Encode(reply)
 }
 
 func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int, string, string) {
@@ -198,42 +220,15 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 	if !validMathAnswer.MatchString(answer) {
 		return 422, "message", "请输入计算结果。如果没有看到题目，请重新打开验证页。"
 	}
-	token, _ := payload["token"].(string)
-	if len(token) == 0 || len(token) > 2048 {
-		return 400, "message", "请重新完成 Cloudflare 验证。"
-	}
-	data, _ := json.Marshal(map[string]string{"secret": h.secret, "response": token})
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.siteverify, bytes.NewReader(data))
-	if err != nil {
-		return 503, "message", "暂时无法连接 Cloudflare，请稍后重试。"
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return 503, "message", "暂时无法连接 Cloudflare，请稍后重试。"
-	}
-	defer resp.Body.Close()
-	var result struct {
-		Success                 *bool `json:"success"`
-		Hostname, Action, Cdata string
-		Codes                   []string `json:"error-codes"`
-	}
-	const maxResponse = 64 << 10
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if err != nil || len(body) > maxResponse || resp.StatusCode/100 != 2 || json.Unmarshal(body, &result) != nil || result.Success == nil {
-		return 503, "message", "暂时无法连接 Cloudflare，请稍后重试。"
-	}
-	if !*result.Success {
-		for _, code := range result.Codes {
-			switch code {
-			case "internal-error", "missing-input-secret", "invalid-input-secret", "bad-request":
-				log.Printf("Turnstile siteverify: %s", code)
-				return 503, "message", "人机验证服务暂时不可用，请稍后重试。"
-			}
+	if payload["operation"] == "phrase" {
+		if _, mixed := payload["token"]; mixed || !fallbackReady(h.token, challenge, str(payload["fallbackTicket"])) {
+			return 400, "message", "文字验证尚不可用，请稍后重试或重新打开验证页。"
 		}
-	}
-	if !*result.Success || result.Hostname != h.host || result.Action != "group_join" || result.Cdata != challenge {
-		return 403, "message", "Cloudflare 验证未通过，请重新验证。"
+		if strings.TrimSpace(str(payload["phrase"])) != fallbackPhrase {
+			return 400, "message", "请输入「" + fallbackPhrase + "」，不含引号。"
+		}
+	} else if status, msg := h.checkTurnstile(r, challenge, str(payload["token"])); status != 0 {
+		return status, "message", msg
 	}
 	value, _ := strconv.Atoi(answer)
 	if value != expected {
@@ -248,4 +243,44 @@ func (h *verificationHTTP) verify(r *http.Request, payload map[string]any) (int,
 		return 410, "message", expiredChallenge
 	}
 	return 200, "message", webSolvedText
+}
+
+func (h *verificationHTTP) checkTurnstile(r *http.Request, challenge, token string) (int, string) {
+	if len(token) == 0 || len(token) > 2048 {
+		return 400, "请重新完成 Cloudflare 验证。"
+	}
+	data, _ := json.Marshal(map[string]string{"secret": h.secret, "response": token})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.siteverify, bytes.NewReader(data))
+	if err != nil {
+		return 503, "暂时无法连接 Cloudflare，请稍后重试。"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return 503, "暂时无法连接 Cloudflare，请稍后重试。"
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Success                 *bool `json:"success"`
+		Hostname, Action, Cdata string
+		Codes                   []string `json:"error-codes"`
+	}
+	const maxResponse = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(body) > maxResponse || resp.StatusCode/100 != 2 || json.Unmarshal(body, &result) != nil || result.Success == nil {
+		return 503, "暂时无法连接 Cloudflare，请稍后重试。"
+	}
+	if !*result.Success {
+		for _, code := range result.Codes {
+			switch code {
+			case "internal-error", "missing-input-secret", "invalid-input-secret", "bad-request":
+				log.Printf("Turnstile siteverify: %s", code)
+				return 503, "人机验证服务暂时不可用，请稍后重试。"
+			}
+		}
+	}
+	if !*result.Success || result.Hostname != h.host || result.Action != "group_join" || result.Cdata != challenge {
+		return 403, "Cloudflare 验证未通过，请重新验证。"
+	}
+	return 0, ""
 }
