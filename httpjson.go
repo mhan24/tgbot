@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -80,6 +81,19 @@ func httpRetryDelay(err error, minimum time.Duration) time.Duration {
 	return minimum
 }
 
+var errHTTPTimeout = errors.New("request timed out")
+var errHTTPRequest = errors.New("request failed")
+var errHTTPResponse = errors.New("unreadable response")
+
+// Keep timeout information without exposing request URLs, tokens or response data.
+func safeHTTPError(err, fallback error) error {
+	var networkErr net.Error
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
+		return errHTTPTimeout
+	}
+	return fallback
+}
+
 // Keep JSON numbers as decimals, including Telegram IDs and exchange rates.
 func decodeObject(r io.Reader) (M, error) {
 	const maxJSONBytes = 16 << 20
@@ -88,10 +102,10 @@ func decodeObject(r io.Reader) (M, error) {
 	dec.UseNumber()
 	var m M
 	if err := dec.Decode(&m); err != nil || m == nil {
-		return nil, errors.New("unreadable response")
+		return nil, safeHTTPError(err, errHTTPResponse)
 	}
 	if _, err := dec.Token(); err != io.EOF || body.N == 0 {
-		return nil, errors.New("unreadable response")
+		return nil, safeHTTPError(err, errHTTPResponse)
 	}
 	return m, nil
 }
@@ -136,7 +150,7 @@ func httpJSONContext(ctx context.Context, method, url string, body any, headers 
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("request failed")
+		return nil, safeHTTPError(err, errHTTPRequest)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {

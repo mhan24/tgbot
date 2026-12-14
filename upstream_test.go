@@ -339,7 +339,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	b.url = srv.URL + "/"
+	b.urls = map[binSource]string{binNet: srv.URL + "/"}
 	if _, err := b.Query([]string{"card45717360"}); err == nil || err.Error() != binUsage || calls != 0 {
 		t.Fatal("accepted nonnumeric BIN")
 	}
@@ -372,7 +372,7 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 			t.Fatalf("partial BIN response: calls=%d text=%q err=%v", calls, text, err)
 		}
 	}
-	for _, tc := range []struct{ bin, has string }{{"123456", "未收录"}, {"333333", "限流"}, {"444444", "暂时不可用"}, {"123456", "未收录"}} {
+	for _, tc := range []struct{ bin, has string }{{"123456", "未收录"}, {"333333", "限流"}, {"444444", "限流"}, {"123456", "未收录"}} {
 		_, err := b.Query([]string{tc.bin})
 		if err == nil || !strings.Contains(err.Error(), tc.has) {
 			t.Fatal(tc, err)
@@ -382,13 +382,13 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted.url = srv.URL + "/"
-	if _, err := restarted.Query([]string{"444444"}); !errors.Is(err, errBinUnavailable) {
+	restarted.urls = map[binSource]string{binNet: srv.URL + "/"}
+	if _, err := restarted.Query([]string{"444444"}); err == nil || !strings.Contains(err.Error(), "限流") || !strings.Contains(err.Error(), "秒后重试") {
 		t.Fatal("lost BIN cooldown after restart", err)
 	}
 	got, err := restarted.Query([]string{"45717360"})
 	var until int64
-	if err != nil || got != text || calls != 4 || db.QueryRow("SELECT value FROM meta WHERE key='bin_retry'").Scan(&until) != nil || time.Until(time.Unix(until, 0)) < 9*time.Minute {
+	if err != nil || got != text || calls != 4 || db.QueryRow("SELECT value FROM meta WHERE key='bin_rate_retry'").Scan(&until) != nil || time.Until(time.Unix(until, 0)) < 9*time.Minute {
 		t.Fatal(calls, err)
 	}
 	if _, err := db.Exec("UPDATE bin_cache SET fetched=unixepoch()-86401"); err != nil {
@@ -400,6 +400,64 @@ func TestBINCachingFormattingAndStatusCodes(t *testing.T) {
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM bin_cache").Scan(&n); err != nil || n != 0 {
 		t.Fatal(err, n)
+	}
+}
+
+func TestBINTimeoutDoesNotBlockNextLookup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/111111":
+			// Stall before sending headers.
+		case "/222222":
+			fmt.Fprint(w, `{"scheme":`)
+			w.(http.Flusher).Flush()
+		case "/333333":
+			fmt.Fprint(w, `{"scheme":"visa"}`)
+			return
+		default:
+			t.Errorf("unexpected request %q", r.URL.Path)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	b, err := NewBinLookup(queryToolDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.urls = map[binSource]string{binNet: srv.URL + "/"}
+	b.timeout = 100 * time.Millisecond
+	for _, number := range []string{"111111", "222222"} {
+		if _, err := b.Query([]string{number}); err == nil || !strings.Contains(err.Error(), "超时") || strings.Contains(err.Error(), number) {
+			t.Fatalf("timeout: %v", err)
+		}
+	}
+	b.timeout = time.Second
+	if got, err := b.Query([]string{"333333"}); err != nil || !strings.Contains(got, "Visa") {
+		t.Fatalf("lookup after timeout: %q, %v", got, err)
+	}
+}
+
+func TestBINConnectionFailureAndLegacyCooldown(t *testing.T) {
+	db := queryToolDB(t)
+	b, err := NewBinLookup(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	b.urls = map[binSource]string{binNet: srv.URL + "/"}
+	if _, err := b.Query([]string{"111111"}); err == nil || !strings.Contains(err.Error(), "无法连接") || strings.Contains(err.Error(), srv.URL) {
+		t.Fatalf("connection failure: %v", err)
+	}
+	if err := b.cooldown(binNet); err != nil {
+		t.Fatal("unexpected cooldown", err)
+	}
+	if err := deferUpstream(db, "bin_retry", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Query([]string{"111111"}); !errors.Is(err, errBinUnavailable) {
+		t.Fatal("ignored existing cooldown", err)
 	}
 }
 
@@ -416,7 +474,7 @@ func TestBINEmptyUpstreamResultBacksOff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.url = srv.URL + "/"
+		b.urls = map[binSource]string{binNet: srv.URL + "/"}
 		if _, err := b.Query([]string{number}); !errors.Is(err, errBinUnavailable) {
 			t.Fatal(err)
 		}
@@ -440,7 +498,7 @@ func TestBINReplyFitsTelegramFromUpstreamAndExistingCache(t *testing.T) {
 		json.NewEncoder(w).Encode(M{"scheme": "visa", "bank": M{"url": large, "name": "Bank & Co"}})
 	}))
 	defer srv.Close()
-	b.url = srv.URL + "/"
+	b.urls = map[binSource]string{binNet: srv.URL + "/"}
 	raw, err := json.Marshal(binPayload{Version: 3, Scheme: "visa", BankURL: large, BankName: "Bank & Co"})
 	if err != nil {
 		t.Fatal(err)
